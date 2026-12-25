@@ -168,12 +168,23 @@ pub fn armor(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input 
 
     def test_scanner_flags_disable_caller_suppressions(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            base = Path(directory)
+            root, scratch = base / "source", base / "scratch"
+            root.mkdir()
+            scratch.mkdir()
             (root / ".github/workflows").mkdir(parents=True)
             (root / ".github/workflows/ci.yml").write_text("name: example\n")
             calls = []
+            observed = {}
             def record(command, **kwargs):
                 calls.append(command)
+                if "--report-path" not in command:
+                    return None
+                report = Path(command[command.index("--report-path") + 1])
+                observed["report"] = report
+                observed["mode"] = report.parent.stat().st_mode & 0o777
+                report.write_bytes(b"[]")
+                return common.CommandResult(0, b"")
             binaries = {"actionlint": Path("/trusted/actionlint"), "zizmor": Path("/trusted/zizmor")}
             ci.scan_workflows(root, binaries, runner=record)
             self.assertIn("-config-file", calls[0])
@@ -181,10 +192,13 @@ pub fn armor(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input 
             self.assertIn("--no-ignores", calls[1])
             self.assertIn("--collect=all", calls[1])
             self.assertIn("--strict-collection", calls[1])
-            ci.scan_secrets(root, Path("/trusted/gitleaks"), root, runner=record)
+            ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=record)
             self.assertIn("--ignore-gitleaks-allow", calls[2])
-            self.assertIn("--redact=100", calls[2])
             self.assertIn("--gitleaks-ignore-path", calls[2])
+            self.assertIn("--report-format", calls[2])
+            self.assertFalse(observed["report"].resolve().is_relative_to(root.resolve()))
+            self.assertEqual(observed["mode"], 0o700)
+            self.assertEqual(list(scratch.glob("armorer-gitleaks-*")), [])
 
     def test_implicit_cargo_deny_exceptions_cannot_override_policy(self):
         with tempfile.TemporaryDirectory() as directory:

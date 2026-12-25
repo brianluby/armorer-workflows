@@ -123,9 +123,23 @@ configuration; caller `.github/actionlint.yaml`/`.yml` ignore rules cannot bypas
 it. Zizmor 1.30.1 runs offline with strict
 collection, no configuration/ignore rules, and collection ignoring `.gitignore`.
 Gitleaks 8.30.1 scans present files with trusted built-in rules, an external empty
-ignore file, inline ignores disabled and full redaction. Process output is captured
-and never printed on failure; only gate names and static errors appear. Secret
-values and matched source lines are never emitted or uploaded. Full Git history
+ignore file and inline ignores disabled. The raw JSON report is written only to a
+private temporary directory outside the caller checkout (0700 directory, 0600
+report of at most 8 MiB), validated strictly and deleted on success, failure,
+interruption and timeout. Process output is captured and never printed; only gate
+names, sanitized counts, rule identifiers and repository-relative locations
+appear. Secret values and matched source lines are never emitted or uploaded.
+
+A `generic-api-key` finding is classified as non-secret metadata only when its
+value is a 64-character lowercase SHA-256 digest and the quoted key on that line
+names a regular, non-symlink file inside the checkout whose actual SHA-256 equals
+the value. Sibling-relative, root-relative and uniquely matched basename paths are
+accepted; multiple independent findings on the same line, all other rules,
+unverifiable or ambiguous digests, plain identifiers and digest-shaped credentials
+that do not verify against the named file remain blocking. Caller scanner config,
+ignore files and inline annotations remain ineffective. Failure categories
+distinguish blocking findings (with counts, rules and locations), scanner execution
+errors, configuration/report validation errors and timeouts. Full Git history
 scanning and online-only Zizmor audits remain explicit follow-ups; passing these
 scanners is not proof that no secret or workflow vulnerability exists.
 
@@ -140,7 +154,8 @@ to compile, so its reviewed native binary avoids changing the consumer toolchain
 
 Run `python3 -m unittest discover -s tests -p 'tests_*.py'` for boundary tests.
 Set `ARMORER_TEST_TOOLS` to a directory of verified native tools to enable real
-scanner failures; `ARMORER_TEST_NETWORK=1` additionally runs live RustSec freshness,
+scanner failures, including real Gitleaks classification and trust-boundary
+regressions; `ARMORER_TEST_NETWORK=1` additionally runs live RustSec freshness,
 registry license checks, denied-license and stale-feed failures, and locked native
 tests/lints for all three profiles. Hosted development CI runs these on all three
 runner platforms. The separate `rehearsal.yml` calls the actual no-input reusable

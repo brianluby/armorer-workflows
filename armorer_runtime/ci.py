@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 from datetime import date, datetime, timezone
+import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
+import stat
 import sys
 import tempfile
 import tomllib
@@ -140,14 +142,253 @@ def scan_workflows(root: Path, binaries: dict[str, Path], runner=common.run) -> 
             "--collect=all", str(root / ".github")], cwd=root)
 
 
-def scan_secrets(root: Path, binary: Path, scratch: Path, runner=common.run) -> None:
+SECRET_RULE = "generic-api-key"
+SECRET_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+SECRET_RULE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+SAFE_PATH_CHARACTER = re.compile(r"[A-Za-z0-9._/-]")
+SECRET_KEY = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
+MAX_SECRET_REPORT = 8 * 1024 * 1024
+MAX_SECRET_FINDINGS = 100000
+MAX_SECRET_LINE = 64 * 1024
+
+
+def _regular_inside(root: Path, path: Path) -> bool:
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return False
+    candidate = root
+    for part in relative.parts:
+        candidate = candidate / part
+        if candidate.is_symlink():
+            return False
+    return candidate.is_file()
+
+
+def _secret_report(path: Path, root: Path) -> list[dict]:
+    require(path.is_file() and not path.is_symlink(), "secret scan report missing")
+    require(path.stat().st_size <= MAX_SECRET_REPORT, "secret scan report exceeds limit")
+
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            require(key not in result, "invalid secret scan report")
+            result[key] = value
+        return result
+
+    try:
+        data = json.loads(path.read_bytes(), object_pairs_hook=pairs)
+    except (ValueError, UnicodeError) as error:
+        raise Failure("invalid secret scan report") from error
+    require(isinstance(data, list) and len(data) <= MAX_SECRET_FINDINGS, "invalid secret scan report")
+    findings = []
+    for item in data:
+        require(isinstance(item, dict), "invalid secret scan report")
+        rule, source, line, secret = (item.get("RuleID"), item.get("File"),
+                                      item.get("StartLine"), item.get("Secret"))
+        require(isinstance(rule, str) and SECRET_RULE_ID.fullmatch(rule) is not None and
+                isinstance(source, str) and 0 < len(source) <= 4096 and "\x00" not in source and
+                type(line) is int and 1 <= line <= 1000000000 and
+                isinstance(secret, str) and 0 < len(secret) <= 4096,
+                "invalid secret scan report")
+        candidate = Path(source)
+        require(candidate.is_absolute(), "invalid secret scan report")
+        resolved = candidate.resolve()
+        require(resolved.is_relative_to(root) and resolved != root, "invalid secret scan report")
+        findings.append({"rule": rule, "path": resolved.relative_to(root).as_posix(),
+                         "source": resolved, "line": line, "secret": secret})
+    return findings
+
+
+def _matched_line(path: Path, number: int) -> str | None:
+    try:
+        with path.open("rb") as handle:
+            for index in range(1, number + 1):
+                data = handle.readline(MAX_SECRET_LINE + 1)
+                if not data:
+                    return None
+                if len(data) > MAX_SECRET_LINE:
+                    if index == number:
+                        return None
+                    while data and not data.endswith(b"\n"):
+                        data = handle.readline(MAX_SECRET_LINE + 1)
+                    continue
+                if index == number:
+                    return data.decode("utf-8", "replace")
+    except OSError:
+        return None
+    return None
+
+
+def _claimed_path(line: str, secret: str) -> str | None:
+    offset = line.find(secret)
+    if offset <= 0:
+        return None
+    prefix = line[:offset]
+    matches = list(SECRET_KEY.finditer(prefix))
+    if not matches:
+        return None
+    token = matches[-1]
+    if re.fullmatch(r"\s*(?:=|:)\s*[\"'`]?", prefix[token.end():]) is None:
+        return None
+    try:
+        key = json.loads('"' + token.group(1) + '"')
+    except (ValueError, UnicodeError):
+        return None
+    if not isinstance(key, str) or not 0 < len(key) <= 1024:
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in key) or "\\" in key or ":" in key:
+        return None
+    relative = PurePosixPath(key)
+    if relative.is_absolute() or any(part in ("", ".", "..") for part in relative.parts):
+        return None
+    return key
+
+
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _basename_index(root: Path) -> dict[str, list[Path]] | None:
+    index = {}
+    count = 0
+    for directory, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(entry for entry in dirnames
+                             if entry != ".git" and not (Path(directory) / entry).is_symlink())
+        for name in filenames:
+            count += 1
+            if count > 200000:
+                return None
+            candidate = Path(directory) / name
+            try:
+                if not stat.S_ISREG(candidate.lstat().st_mode):
+                    continue
+            except OSError:
+                continue
+            matches = index.setdefault(name, [])
+            if len(matches) < 2:
+                matches.append(candidate)
+    return index
+
+
+def _unique_basename(root: Path, name: str, cache: dict) -> Path | None:
+    if "index" not in cache:
+        cache["index"] = _basename_index(root)
+    index = cache["index"]
+    if index is None:
+        return None
+    matches = index.get(name, [])
+    return matches[0] if len(matches) == 1 else None
+
+
+def _verified_digest(root: Path, source: Path, key: str, secret: str, cache: dict) -> bool:
+    for candidate in (source.parent / key, root / key):
+        if _regular_inside(root, candidate):
+            try:
+                return _file_digest(candidate) == secret
+            except OSError:
+                return False
+    if len(PurePosixPath(key).parts) != 1:
+        return False
+    match = _unique_basename(root, key, cache)
+    if match is None:
+        return False
+    try:
+        return _file_digest(match) == secret
+    except OSError:
+        return False
+
+
+def _classify_secrets(root: Path, findings: list[dict]) -> tuple[int, list[dict]]:
+    counts = {}
+    for finding in findings:
+        location = (finding["path"], finding["line"])
+        counts[location] = counts.get(location, 0) + 1
+    verified = 0
+    blocking = []
+    cache = {}
+    for finding in findings:
+        accepted = False
+        if (finding["rule"] == SECRET_RULE and SECRET_DIGEST.fullmatch(finding["secret"]) and
+                counts[(finding["path"], finding["line"])] == 1):
+            line = _matched_line(finding["source"], finding["line"])
+            key = _claimed_path(line, finding["secret"]) if line is not None else None
+            if key is not None and _verified_digest(root, finding["source"], key, finding["secret"], cache):
+                accepted = True
+        if accepted:
+            verified += 1
+        else:
+            blocking.append(finding)
+    return verified, blocking
+
+
+def _safe_path(value: str) -> str:
+    cleaned = "".join(character if SAFE_PATH_CHARACTER.fullmatch(character) else "?" for character in value)
+    return cleaned[:240] or "?"
+
+
+def _blocking_message(blocking: list[dict], verified: int) -> str:
+    rules = {}
+    for item in blocking:
+        rules[item["rule"]] = rules.get(item["rule"], 0) + 1
+    rule_text = ", ".join(f"{name}={rules[name]}" for name in sorted(rules))
+    ordered = sorted(blocking, key=lambda item: (item["path"], item["line"], item["rule"]))
+    shown = ordered[:20]
+    locations = ", ".join(f"{_safe_path(item['path'])}:{item['line']}[{item['rule']}]" for item in shown)
+    more = f", +{len(ordered) - len(shown)} more" if len(ordered) > len(shown) else ""
+    return (f"secret scan failed: {len(blocking)} blocking finding(s) ({rule_text}); "
+            f"verified non-secret metadata: {verified}; locations: {locations}{more}; "
+            "remove or replace the reported value, rotate any exposed credential, and rerun")
+
+
+def scan_secrets(root: Path, binary: Path, scratch: Path, runner=common.execute) -> None:
+    root = root.resolve(strict=True)
+    scratch = scratch.resolve()
+    require(not scratch.is_relative_to(root), "secret scan scratch must be outside source")
     config = scratch / "gitleaks.toml"
-    config.write_text('[extend]\nuseDefault = true\n')
     ignore = scratch / ".gitleaksignore"
-    ignore.write_text("")
-    # No matched data is printed, including tool errors; only the stage is reported.
-    runner([str(binary), "dir", str(root), "--config", str(config), "--gitleaks-ignore-path", str(ignore),
-            "--ignore-gitleaks-allow", "--redact=100", "--no-banner", "--no-color", "--timeout", "120"], cwd=scratch)
+    try:
+        config.write_text('[extend]\nuseDefault = true\n')
+        ignore.write_text("")
+    except OSError as error:
+        raise Failure("secret scan failed: scanner configuration or report validation error") from error
+    with tempfile.TemporaryDirectory(prefix="armorer-gitleaks-", dir=scratch) as directory:
+        private = Path(directory)
+        os.chmod(private, 0o700)
+        report = private / "report.json"
+        try:
+            report.write_bytes(b"")
+            os.chmod(report, 0o600)
+        except OSError as error:
+            raise Failure("secret scan failed: scanner configuration or report validation error") from error
+        try:
+            # The raw report stays in private temporary storage; only the stage and sanitized
+            # counts, rules and locations are ever printed.
+            result = runner([str(binary), "dir", str(root), "--config", str(config),
+                             "--gitleaks-ignore-path", str(ignore), "--ignore-gitleaks-allow",
+                             "--no-banner", "--no-color", "--timeout", "120",
+                             "--report-format", "json", "--report-path", str(report)], cwd=scratch)
+        except common.CommandTimeout as error:
+            raise Failure("secret scan failed: scanner timed out") from error
+        except OSError as error:
+            raise Failure("secret scan failed: scanner execution error") from error
+        if result.returncode not in (0, 1):
+            raise Failure(f"secret scan failed: scanner execution error (exit {result.returncode})")
+        try:
+            os.chmod(report, 0o600)
+            findings = _secret_report(report, root)
+        except (Failure, OSError) as error:
+            raise Failure("secret scan failed: scanner configuration or report validation error") from error
+        require((result.returncode == 0) == (not findings),
+                "secret scan failed: scanner configuration or report validation error")
+        verified, blocking = _classify_secrets(root, findings)
+        if blocking:
+            raise Failure(_blocking_message(blocking, verified))
+        print(f"Armorer CI secret scan: no blocking findings; verified non-secret metadata: {verified}", flush=True)
 
 
 def cargo_commands(case: dict, has_doctests: bool) -> list[list[str]]:
