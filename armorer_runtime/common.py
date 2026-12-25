@@ -33,6 +33,10 @@ class Failure(Exception):
     """A static, non-secret workflow failure message."""
 
 
+class CommandTimeout(Failure):
+    """A fixed command exceeded its deadline."""
+
+
 def require(condition: bool, message: str) -> None:
     if not condition:
         raise Failure(message)
@@ -78,8 +82,14 @@ def base_environment(forbidden_root: Path | None = None) -> dict[str, str]:
     return env
 
 
-def run(argv: list[str], *, cwd: Path, env: dict[str, str] | None = None,
-        timeout: int = 1800, capture: bool = False, max_output: int = 16 * 1024 * 1024) -> bytes:
+@dataclass(frozen=True)
+class CommandResult:
+    returncode: int
+    stdout: bytes
+
+
+def execute(argv: list[str], *, cwd: Path, env: dict[str, str] | None = None,
+            timeout: int = 1800, capture: bool = False, max_output: int = 16 * 1024 * 1024) -> CommandResult:
     """Run an argument array; captured output is bounded and never printed on error."""
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         process = subprocess.Popen(argv, cwd=cwd, env=env or base_environment(), stdin=subprocess.DEVNULL,
@@ -87,15 +97,15 @@ def run(argv: list[str], *, cwd: Path, env: dict[str, str] | None = None,
         deadline = time.monotonic() + timeout
         try:
             while process.poll() is None:
-                require(time.monotonic() < deadline, "fixed command timed out")
+                if time.monotonic() >= deadline:
+                    raise CommandTimeout("fixed command timed out")
                 require(os.fstat(stdout.fileno()).st_size <= max_output and
                         os.fstat(stderr.fileno()).st_size <= max_output, "fixed command exceeded output limit")
                 time.sleep(0.05)
-            require(process.returncode == 0, "fixed command failed")
             require(os.fstat(stdout.fileno()).st_size <= max_output and
                     os.fstat(stderr.fileno()).st_size <= max_output, "fixed command exceeded output limit")
             stdout.seek(0)
-            return stdout.read() if capture else b""
+            return CommandResult(process.returncode, stdout.read() if capture else b"")
         finally:
             # Cargo build scripts must not survive a failed gate or successful command.
             try:
@@ -103,6 +113,14 @@ def run(argv: list[str], *, cwd: Path, env: dict[str, str] | None = None,
             except ProcessLookupError:
                 pass
             process.wait()
+
+
+def run(argv: list[str], *, cwd: Path, env: dict[str, str] | None = None,
+        timeout: int = 1800, capture: bool = False, max_output: int = 16 * 1024 * 1024) -> bytes:
+    """Run an argument array and require a successful exit; output stays private unless captured."""
+    result = execute(argv, cwd=cwd, env=env, timeout=timeout, capture=capture, max_output=max_output)
+    require(result.returncode == 0, "fixed command failed")
+    return result.stdout
 
 
 def strict_json(data: bytes) -> dict:

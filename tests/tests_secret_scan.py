@@ -1,0 +1,468 @@
+"""Trusted secret-scan classification, sanitized diagnostics and failure modes."""
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from armorer_runtime import ci, common
+
+# Synthetic, nonfunctional credential shapes assembled so this source tree does not contain them.
+GITHUB_PAT = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
+HIGH_ENTROPY = "".join(("Zx9Yw8Vu7Ts6Rq5Po4Nm", "3Lk2Ji1Hg0Fe"))
+BEARER = "curl -H 'Authorization: Bearer " + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6" + "' https://example.invalid"
+SYNTHETIC_IDENTIFIER = "pk_" + "pydantic_v2_perf"
+PRIVATE_KEY = "".join(("-----BEGIN " + "RSA PRIVATE KEY-----\n",
+                       "MIIfakekeymaterialbW9yZWZha2VrZXltYXRlcmlhbA==c3ludGhldGlj\n",
+                       "-----END " + "RSA PRIVATE KEY-----\n"))
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def finding(root: Path, relative: str, line: int, secret: str, rule: str = "generic-api-key") -> dict:
+    return {"RuleID": rule, "File": str(root / relative), "StartLine": line, "Secret": secret}
+
+
+def report_runner(payload, code=None, seen=None, check=None):
+    data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    exit_code = (2 if payload else 0) if code is None else code
+
+    def runner(argv, **kwargs):
+        if seen is not None:
+            seen.append(list(argv))
+        if check is not None:
+            check(argv, kwargs)
+        report = Path(argv[argv.index("--report-path") + 1])
+        report.write_bytes(data)
+        os.chmod(report, 0o600)
+        return common.CommandResult(exit_code, b"")
+
+    return runner
+
+
+def tree(base: Path) -> tuple[Path, Path]:
+    root, scratch = base / "source", base / "scratch"
+    root.mkdir()
+    scratch.mkdir()
+    return root.resolve(), scratch.resolve()
+
+
+class SecretScanClassificationTests(unittest.TestCase):
+    def test_verified_file_digests_in_json_and_toml_are_accepted_repeatedly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            migration = b"migration bytes\n"
+            second = b"019 migration bytes\n"
+            (root / "crates/migrations").mkdir(parents=True)
+            (root / "crates/migrations/005_fts_porter_tokenizer.sql").write_bytes(migration)
+            (root / "crates/migrations/019_choice_tokens.sql").write_bytes(second)
+            (root / "contract-snapshot.toml").write_text(
+                '[migrations]\n"005_fts_porter_tokenizer.sql" = "' + digest(migration) +
+                '"\n"019_choice_tokens.sql" = "' + digest(second) + '"\n')
+            log = b"evaluation log\n"
+            (root / "evidence").mkdir()
+            (root / "evidence/set-api-green.log").write_bytes(log)
+            (root / "evidence/provenance.json").write_text(
+                '{\n  "set-api-green.log": "' + digest(log) + '"\n}\n')
+            artifact = b"model weights\n"
+            (root / "data").mkdir()
+            (root / "data/tokenizer.bin").write_bytes(artifact)
+            (root / "metadata").mkdir()
+            (root / "metadata/provenance.json").write_text(
+                '{\n  "data/tokenizer.bin": "' + digest(artifact) + '"\n}\n')
+            findings = [
+                finding(root, "contract-snapshot.toml", 2, digest(migration)),
+                finding(root, "contract-snapshot.toml", 3, digest(second)),
+                finding(root, "evidence/provenance.json", 2, digest(log)),
+                finding(root, "metadata/provenance.json", 2, digest(artifact)),
+            ]
+            for _ in range(2):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                    runner=report_runner(findings))
+                self.assertIn("no blocking findings", output.getvalue())
+                self.assertIn("verified non-secret metadata: 4", output.getvalue())
+                for value in (digest(migration), digest(second), digest(log), digest(artifact)):
+                    self.assertNotIn(value, output.getvalue())
+
+    def test_duplicate_digest_occurrence_cannot_claim_metadata_for_credential(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = b"public artifact\n"
+            (root / "artifact.bin").write_bytes(artifact)
+            value = digest(artifact)
+            (root / "duplicate.json").write_text(
+                '{\n  "artifact.bin": "' + value + '", "api_key": "' + value + '"\n}\n')
+            findings = [finding(root, "duplicate.json", 2, value)]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(findings))
+            message = str(caught.exception)
+            self.assertIn("1 blocking finding(s)", message)
+            self.assertIn("verified non-secret metadata: 0", message)
+            self.assertNotIn(value, message)
+
+    def test_digest_verification_io_errors_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = b"public artifact\n"
+            (root / "data").mkdir()
+            (root / "data/tokenizer.bin").write_bytes(artifact)
+            (root / "metadata").mkdir()
+            (root / "metadata/provenance.json").write_text(
+                '{\n  "data/tokenizer.bin": "' + digest(artifact) + '"\n}\n')
+            migration = b"-- migration\n"
+            (root / "crates/migrations").mkdir(parents=True)
+            (root / "crates/migrations/005_fts_porter_tokenizer.sql").write_bytes(migration)
+            (root / "contract-snapshot.toml").write_text(
+                '[migrations]\n"005_fts_porter_tokenizer.sql" = "' + digest(migration) + '"\n')
+            for relative, line, secret in (
+                ("metadata/provenance.json", 2, digest(artifact)),
+                ("contract-snapshot.toml", 2, digest(migration)),
+            ):
+                with self.subTest(relative=relative), patch.object(
+                        ci, "_file_digest", side_effect=OSError("denied")):
+                    with self.assertRaises(common.Failure) as caught:
+                        ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                        runner=report_runner([finding(root, relative, line, secret)]))
+                    message = str(caught.exception)
+                    self.assertIn("1 blocking finding(s)", message)
+                    self.assertIn("verified non-secret metadata: 0", message)
+                    self.assertNotIn(secret, message)
+
+    def test_displayed_paths_redact_detected_secret_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            (root / "tests/fixtures").mkdir(parents=True)
+            relative = "tests/fixtures/leak-" + GITHUB_PAT + ".txt"
+            (root / relative).write_text("token=" + GITHUB_PAT + "\n")
+            payload = [finding(root, relative, 1, GITHUB_PAT, rule="github-pat")]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
+            message = str(caught.exception)
+            self.assertNotIn(GITHUB_PAT, message)
+            self.assertIn("leak-REDACTED.txt:1[github-pat]", message)
+
+    def test_unverifiable_ambiguous_and_non_digest_findings_remain_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = b"public artifact\n"
+            (root / "artifact.txt").write_bytes(artifact)
+            value = digest(artifact)
+            (root / "contract-snapshot.toml").write_text('"KeyedWrite" = "' + "a" * 64 + '"\n')
+            (root / "hash.json").write_text('{\n  "sha256": "' + value + '"\n}\n')
+            (root / "mismatch.json").write_text('{\n  "artifact.txt": "' + "b" * 64 + '"\n}\n')
+            (root / "a").mkdir()
+            (root / "b").mkdir()
+            (root / "a/tokenizer.sql").write_bytes(b"one")
+            (root / "b/tokenizer.sql").write_bytes(b"two")
+            (root / "ambiguous.json").write_text('{\n  "tokenizer.sql": "' + digest(b"one") + '"\n}\n')
+            findings = [
+                finding(root, "contract-snapshot.toml", 1, "a" * 64),
+                finding(root, "hash.json", 2, value),
+                finding(root, "mismatch.json", 2, "b" * 64),
+                finding(root, "ambiguous.json", 2, digest(b"one")),
+            ]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(findings))
+            message = str(caught.exception)
+            self.assertIn("4 blocking finding(s)", message)
+            self.assertIn("verified non-secret metadata: 0", message)
+            self.assertIn("generic-api-key=4", message)
+            for secret in ("a" * 64, value, "b" * 64, digest(b"one")):
+                self.assertNotIn(secret, message)
+
+    def test_synthetic_identifiers_uppercase_hex_and_other_rules_are_not_classified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = b"public artifact\n"
+            (root / "artifact.txt").write_bytes(artifact)
+            value = digest(artifact)
+            (root / "fixture.json").write_text(
+                '{\n  "key": "pk_synthetic_fixture_identifier",\n  "token": "' + value.upper() + '"\n}\n')
+            (root / "hash.json").write_text('{\n  "artifact.txt": "' + value + '"\n}\n')
+            findings = [
+                finding(root, "fixture.json", 2, "pk_synthetic_fixture_identifier"),
+                finding(root, "fixture.json", 3, value.upper()),
+                finding(root, "hash.json", 2, value, rule="aws-access-token"),
+            ]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(findings))
+            message = str(caught.exception)
+            self.assertIn("3 blocking finding(s)", message)
+            self.assertIn("verified non-secret metadata: 0", message)
+            self.assertIn("aws-access-token=1", message)
+            self.assertNotIn("pk_synthetic_fixture_identifier", message)
+            self.assertNotIn(value.upper(), message)
+
+    def test_independent_detections_on_the_same_line_and_same_file_are_retained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = b"public artifact\n"
+            (root / "artifact.txt").write_bytes(artifact)
+            value = digest(artifact)
+            (root / "mixed.json").write_text(
+                '{\n  "artifact.txt": "' + value + '", "token": "credential"\n}\n')
+            findings = [
+                finding(root, "mixed.json", 2, value),
+                finding(root, "mixed.json", 2, "credential", rule="github-pat"),
+            ]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(findings))
+            self.assertIn("2 blocking finding(s)", str(caught.exception))
+            self.assertIn("verified non-secret metadata: 0", str(caught.exception))
+            (root / "second.json").write_text('{\n  "artifact.txt": "' + value + '"\n}\n')
+            (root / "third.json").write_text('{\n  "artifact.txt": "' + "0" * 64 + '"\n}\n')
+            findings = [
+                finding(root, "second.json", 2, value),
+                finding(root, "third.json", 2, "0" * 64),
+            ]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(findings))
+            message = str(caught.exception)
+            self.assertIn("1 blocking finding(s)", message)
+            self.assertIn("verified non-secret metadata: 1", message)
+            self.assertIn("third.json:2", message)
+            self.assertNotIn("second.json", message)
+
+    def test_diagnostics_sanitize_untrusted_paths_and_never_echo_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            nasty = "evil\n::add-mask::DO-NOT-ECHO\x1b[31m.txt"
+            secret = "not-a-digest-credential-value"
+            payload = [{"RuleID": "generic-api-key", "File": str(root / nasty),
+                        "StartLine": 1, "Secret": secret}]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
+            message = str(caught.exception)
+            self.assertNotIn("\n", message)
+            self.assertNotIn("::add-mask", message)
+            self.assertNotIn("\x1b", message)
+            self.assertNotIn(secret, message)
+            self.assertIn("evil", message)
+            self.assertIn("add-mask", message)
+            outside = json.dumps([{"RuleID": "github-pat", "File": "/etc/passwd",
+                                   "StartLine": 1, "Secret": secret}]).encode()
+            with self.assertRaisesRegex(common.Failure, "report validation"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(outside))
+
+    def test_report_validation_rejects_malformed_duplicate_and_oversized_reports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            malformed = [
+                b"{not json",
+                b'[{"RuleID": "github-pat", "RuleID": "github-pat", "File": "/x", "StartLine": 1, "Secret": "s"}]',
+                json.dumps([{"RuleID": "bad rule id", "File": str(root / "x"), "StartLine": 1,
+                             "Secret": "s"}]).encode(),
+                json.dumps([{"RuleID": "github-pat", "File": str(root / "x"), "StartLine": 0,
+                             "Secret": "s"}]).encode(),
+                json.dumps([{"RuleID": "github-pat", "File": "relative", "StartLine": 1,
+                             "Secret": "s"}]).encode(),
+            ]
+            for payload in malformed:
+                with self.subTest(payload=payload[:40]), self.assertRaisesRegex(
+                        common.Failure, "scanner configuration or report validation"):
+                    ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
+            payload = [finding(root, "x", 1, "s", rule="github-pat")]
+            with patch.object(ci, "MAX_SECRET_REPORT", 16):
+                with self.assertRaisesRegex(common.Failure, "scanner configuration or report validation"):
+                    ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
+
+    def test_failure_modes_are_distinct_and_cleanup_always_happens(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            with self.assertRaisesRegex(common.Failure, r"scanner execution error \(exit 3\)"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=lambda argv, **kwargs: common.CommandResult(3, b""))
+            with self.assertRaisesRegex(common.Failure, r"scanner execution error \(exit 1\)"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=lambda argv, **kwargs: common.CommandResult(1, b""))
+            with self.assertRaisesRegex(common.Failure, "scanner configuration or report validation"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=lambda argv, **kwargs: common.CommandResult(0, b""))
+
+            def timeout(argv, **kwargs):
+                raise common.CommandTimeout("fixed command timed out")
+
+            with self.assertRaisesRegex(common.Failure, "scanner timed out"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=timeout)
+            with self.assertRaisesRegex(common.Failure, "scanner execution error"):
+                ci.scan_secrets(root, scratch / "missing-gitleaks", scratch)
+            with self.assertRaisesRegex(common.Failure, "scratch must be outside source"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), root)
+            self.assertEqual(list(scratch.glob("armorer-gitleaks-*")), [])
+            (root / "directory").mkdir()
+            payload = [finding(root, "directory", 1, "s3cr3t-sentinel-value", rule="github-pat")]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
+            self.assertIn("1 blocking finding(s)", str(caught.exception))
+            self.assertIn("verified non-secret metadata: 0", str(caught.exception))
+            self.assertNotIn("s3cr3t-sentinel-value", str(caught.exception))
+
+    def test_findings_with_exit_zero_or_empty_findings_with_leak_exit_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            payload = [finding(root, "x", 1, "credential", rule="github-pat")]
+            with self.assertRaisesRegex(common.Failure, "scanner configuration or report validation"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=report_runner(payload, code=0))
+            with self.assertRaisesRegex(common.Failure, "scanner configuration or report validation"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=report_runner([], code=2))
+            with self.assertRaisesRegex(common.Failure, r"scanner execution error \(exit 1\)"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=report_runner([], code=1))
+
+    def test_partial_scan_with_only_verified_metadata_does_not_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = b"public artifact\n"
+            (root / "data").mkdir()
+            (root / "data/tokenizer.bin").write_bytes(artifact)
+            (root / "metadata").mkdir()
+            (root / "metadata/provenance.json").write_text(
+                '{\n  "data/tokenizer.bin": "' + digest(artifact) + '"\n}\n')
+            payload = [finding(root, "metadata/provenance.json", 2, digest(artifact))]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), self.assertRaisesRegex(
+                    common.Failure, r"scanner execution error \(exit 1\)"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=report_runner(payload, code=1))
+            self.assertEqual(output.getvalue(), "")
+
+    def test_private_report_location_permissions_and_clean_gate_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            observed = {}
+
+            def inspect(argv, kwargs):
+                report = Path(argv[argv.index("--report-path") + 1])
+                observed["report"] = report
+                observed["directory_mode"] = stat.S_IMODE(report.parent.stat().st_mode)
+                observed["report_mode"] = stat.S_IMODE(report.stat().st_mode)
+                observed["cwd"] = kwargs["cwd"]
+                observed["argv"] = list(argv)
+
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=report_runner([], check=inspect))
+            self.assertIn("no blocking findings", output.getvalue())
+            self.assertEqual(observed["directory_mode"], 0o700)
+            self.assertEqual(observed["report_mode"], 0o600)
+            self.assertFalse(observed["report"].resolve().is_relative_to(root))
+            self.assertNotIn("--redact=100", observed["argv"])
+            self.assertIn("--report-format", observed["argv"])
+            self.assertEqual(observed["argv"][observed["argv"].index("--exit-code") + 1], "2")
+            self.assertEqual(list(scratch.glob("armorer-gitleaks-*")), [])
+            self.assertEqual((scratch / "gitleaks.toml").read_text(), "[extend]\nuseDefault = true\n")
+            self.assertEqual((scratch / ".gitleaksignore").read_text(), "")
+
+
+@unittest.skipUnless(os.environ.get("ARMORER_TEST_TOOLS"), "requires reviewed native tool binaries")
+class RealSecretScanTests(unittest.TestCase):
+    binary = Path(os.environ.get("ARMORER_TEST_TOOLS", "")) / "gitleaks"
+
+    def scan(self, root, scratch):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            ci.scan_secrets(root, self.binary, scratch)
+        return output.getvalue()
+
+    def write_verified_metadata(self, root):
+        artifact = b"synthetic artifact contents\n"
+        (root / "data").mkdir(parents=True, exist_ok=True)
+        (root / "data/tokenizer.bin").write_bytes(artifact)
+        (root / "metadata").mkdir(exist_ok=True)
+        (root / "metadata/provenance.json").write_text(
+            '{\n  "data/tokenizer.bin": "' + digest(artifact) + '"\n}\n')
+        migration = b"-- migration\n"
+        (root / "crates/migrations").mkdir(parents=True, exist_ok=True)
+        (root / "crates/migrations/005_fts_porter_tokenizer.sql").write_bytes(migration)
+        (root / "contract-snapshot.toml").write_text(
+            '[migrations]\n"005_fts_porter_tokenizer.sql" = "' + digest(migration) + '"\n')
+        return artifact
+
+    def test_real_scanner_accepts_verified_metadata_and_rejects_credentials(self):
+        cases = {
+            "api_credential": ("src/lib.rs", 'let token = "' + GITHUB_PAT + '";\n'),
+            "bearer_credential": ("docs/example.md", BEARER + "\n"),
+            "cloud_access_key": ("src/config.rs", 'let aws_access_key_id = "' + AWS_KEY + '";\n'),
+            "private_key": ("tests/fixtures/private.pem", PRIVATE_KEY),
+            "high_entropy_credential": ("src/settings.rs", 'let api_key = "' + HIGH_ENTROPY + '";\n'),
+            "documentation_credential": ("docs/guide.md", "Connect with api_key = \"" + HIGH_ENTROPY + "\"\n"),
+            "test_fixture_setting": ("tests/fixtures/settings.rs",
+                                     'let token = "' + GITHUB_PAT + '";\n'),
+            "generated_metadata": ("generated/metadata.json",
+                                   '{\n  "api_key": "' + HIGH_ENTROPY + '"\n}\n'),
+            "synthetic_identifier": ("fixtures/corpus.json",
+                                     '{\n  "key": "' + SYNTHETIC_IDENTIFIER + '"\n}\n'),
+            "unverifiable_checksum": ("snapshot.toml",
+                                      '"KeyedWrite" = "' + digest(b"not in repository") + '"\n'),
+            "credential_alongside_checksum": ("meta/both.json",
+                                              '{\n  "file": "x",\n  "api_key": "' + HIGH_ENTROPY + '"\n}\n'),
+            "duplicate_digest_on_line": ("meta/duplicate.json",
+                                         '{\n  "artifact.bin": "' + digest(b"not in repository") +
+                                         '", "api_key": "' + HIGH_ENTROPY + '"\n}\n'),
+            "multiple_independent_detections": ("generated/multi.txt",
+                                                "aws=" + AWS_KEY + "\ntoken=" + GITHUB_PAT + "\n"),
+            "credential_and_aws_on_one_line": ("src/combined.rs",
+                                               'let token="' + GITHUB_PAT + '"; let aws="' + AWS_KEY + '";\n'),
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = self.write_verified_metadata(root)
+            output = self.scan(root, scratch)
+            self.assertIn("no blocking findings", output)
+            self.assertIn("verified non-secret metadata: 2", output)
+        for name, (relative, content) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                root, scratch = tree(Path(directory))
+                artifact = self.write_verified_metadata(root)
+                if name == "credential_alongside_checksum":
+                    content = ('{\n  "data/tokenizer.bin": "' + digest(artifact) +
+                               '",\n  "api_key": "' + HIGH_ENTROPY + '"\n}\n')
+                if name == "duplicate_digest_on_line":
+                    (root / "artifact.bin").write_bytes(artifact)
+                    content = ('{\n  "artifact.bin": "' + digest(artifact) +
+                               '", "api_key": "' + digest(artifact) + '"\n}\n')
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content)
+                output = io.StringIO()
+                with self.assertRaises(common.Failure) as caught, contextlib.redirect_stdout(output):
+                    ci.scan_secrets(root, self.binary, scratch)
+                message = str(caught.exception)
+                self.assertIn("blocking finding(s)", message)
+                expected = 3 if name == "credential_alongside_checksum" else 2
+                self.assertIn(f"verified non-secret metadata: {expected}", message)
+                for value in (GITHUB_PAT, AWS_KEY, HIGH_ENTROPY, "BEGIN RSA PRIVATE KEY",
+                              SYNTHETIC_IDENTIFIER, digest(b"not in repository"), digest(artifact)):
+                    self.assertNotIn(value, message)
+                    self.assertNotIn(value, output.getvalue())
+                self.assertEqual(list(scratch.glob("armorer-gitleaks-*")), [])
+
+    def test_real_scanner_ignores_repository_suppression_controls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            sentinel = GITHUB_PAT
+            (root / "secret.txt").write_text("token=" + sentinel + " # gitleaks:allow\n")
+            (root / ".gitleaks.toml").write_text('[allowlist]\npaths=[".*"]\n')
+            (root / ".gitleaksignore").write_text("secret.txt:github-pat:1\n")
+            with self.assertRaises(common.Failure) as caught:
+                self.scan(root, scratch)
+            self.assertNotIn(sentinel, str(caught.exception))
+            self.assertIn("secret.txt", str(caught.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: brianluby/armorer-workflows
-          ref: 8c5079d915068c058a8b814d22b1987dcfa6b005
+          ref: 519af57c270e37cae37d543f3117baaba3793ef3
           path: fixture-runtime-controls
           persist-credentials: false
       - name: Install exact fixture compiler
@@ -50,7 +50,7 @@ jobs:
           from pathlib import Path
           controls = Path.cwd() / "fixture-runtime-controls/armorer_runtime/common.py"
           assert controls.is_file() and not controls.is_symlink()
-          assert hashlib.sha256(controls.read_bytes()).hexdigest() == "caff29c7ae2e9b98d5ac135db1bba3a75a9a179ae865f3ad4b0b95ba4f86f25f"
+          assert hashlib.sha256(controls.read_bytes()).hexdigest() == "22db938422e365bdb36bd5f9df4f0bcdd3b138469e8b41f4751427682ff526ec"
           spec = importlib.util.spec_from_file_location("fixed_intake_controls", controls)
           fixed = importlib.util.module_from_spec(spec)
           sys.modules[spec.name] = fixed
