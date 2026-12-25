@@ -221,6 +221,8 @@ def _matched_line(path: Path, number: int) -> str | None:
 
 
 def _claimed_path(line: str, secret: str) -> str | None:
+    if line.count(secret) != 1:
+        return None
     offset = line.find(secret)
     if offset <= 0:
         return None
@@ -338,7 +340,14 @@ def _blocking_message(blocking: list[dict], verified: int) -> str:
     rule_text = ", ".join(f"{name}={rules[name]}" for name in sorted(rules))
     ordered = sorted(blocking, key=lambda item: (item["path"], item["line"], item["rule"]))
     shown = ordered[:20]
-    locations = ", ".join(f"{_safe_path(item['path'])}:{item['line']}[{item['rule']}]" for item in shown)
+    secrets = sorted({item["secret"] for item in blocking if item["secret"]}, key=lambda value: (-len(value), value))
+
+    def displayed(path: str) -> str:
+        for secret in secrets:
+            path = path.replace(secret, "REDACTED")
+        return _safe_path(path)
+
+    locations = ", ".join(f"{displayed(item['path'])}:{item['line']}[{item['rule']}]" for item in shown)
     more = f", +{len(ordered) - len(shown)} more" if len(ordered) > len(shown) else ""
     return (f"secret scan failed: {len(blocking)} blocking finding(s) ({rule_text}); "
             f"verified non-secret metadata: {verified}; locations: {locations}{more}; "
@@ -370,13 +379,13 @@ def scan_secrets(root: Path, binary: Path, scratch: Path, runner=common.execute)
             # counts, rules and locations are ever printed.
             result = runner([str(binary), "dir", str(root), "--config", str(config),
                              "--gitleaks-ignore-path", str(ignore), "--ignore-gitleaks-allow",
-                             "--no-banner", "--no-color", "--timeout", "120",
+                             "--no-banner", "--no-color", "--timeout", "120", "--exit-code", "2",
                              "--report-format", "json", "--report-path", str(report)], cwd=scratch)
         except common.CommandTimeout as error:
             raise Failure("secret scan failed: scanner timed out") from error
         except OSError as error:
             raise Failure("secret scan failed: scanner execution error") from error
-        if result.returncode not in (0, 1):
+        if result.returncode not in (0, 2):
             raise Failure(f"secret scan failed: scanner execution error (exit {result.returncode})")
         try:
             os.chmod(report, 0o600)

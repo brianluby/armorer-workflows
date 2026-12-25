@@ -34,7 +34,7 @@ def finding(root: Path, relative: str, line: int, secret: str, rule: str = "gene
 
 def report_runner(payload, code=None, seen=None, check=None):
     data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-    exit_code = (1 if payload else 0) if code is None else code
+    exit_code = (2 if payload else 0) if code is None else code
 
     def runner(argv, **kwargs):
         if seen is not None:
@@ -94,6 +94,63 @@ class SecretScanClassificationTests(unittest.TestCase):
                 self.assertIn("verified non-secret metadata: 4", output.getvalue())
                 for value in (digest(migration), digest(second), digest(log), digest(artifact)):
                     self.assertNotIn(value, output.getvalue())
+
+    def test_duplicate_digest_occurrence_cannot_claim_metadata_for_credential(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = b"public artifact\n"
+            (root / "artifact.bin").write_bytes(artifact)
+            value = digest(artifact)
+            (root / "duplicate.json").write_text(
+                '{\n  "artifact.bin": "' + value + '", "api_key": "' + value + '"\n}\n')
+            findings = [finding(root, "duplicate.json", 2, value)]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(findings))
+            message = str(caught.exception)
+            self.assertIn("1 blocking finding(s)", message)
+            self.assertIn("verified non-secret metadata: 0", message)
+            self.assertNotIn(value, message)
+
+    def test_digest_verification_io_errors_fail_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = b"public artifact\n"
+            (root / "data").mkdir()
+            (root / "data/tokenizer.bin").write_bytes(artifact)
+            (root / "metadata").mkdir()
+            (root / "metadata/provenance.json").write_text(
+                '{\n  "data/tokenizer.bin": "' + digest(artifact) + '"\n}\n')
+            migration = b"-- migration\n"
+            (root / "crates/migrations").mkdir(parents=True)
+            (root / "crates/migrations/005_fts_porter_tokenizer.sql").write_bytes(migration)
+            (root / "contract-snapshot.toml").write_text(
+                '[migrations]\n"005_fts_porter_tokenizer.sql" = "' + digest(migration) + '"\n')
+            for relative, line, secret in (
+                ("metadata/provenance.json", 2, digest(artifact)),
+                ("contract-snapshot.toml", 2, digest(migration)),
+            ):
+                with self.subTest(relative=relative), patch.object(
+                        ci, "_file_digest", side_effect=OSError("denied")):
+                    with self.assertRaises(common.Failure) as caught:
+                        ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                        runner=report_runner([finding(root, relative, line, secret)]))
+                    message = str(caught.exception)
+                    self.assertIn("1 blocking finding(s)", message)
+                    self.assertIn("verified non-secret metadata: 0", message)
+                    self.assertNotIn(secret, message)
+
+    def test_displayed_paths_redact_detected_secret_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            (root / "tests/fixtures").mkdir(parents=True)
+            relative = "tests/fixtures/leak-" + GITHUB_PAT + ".txt"
+            (root / relative).write_text("token=" + GITHUB_PAT + "\n")
+            payload = [finding(root, relative, 1, GITHUB_PAT, rule="github-pat")]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
+            message = str(caught.exception)
+            self.assertNotIn(GITHUB_PAT, message)
+            self.assertIn("leak-REDACTED.txt:1[github-pat]", message)
 
     def test_unverifiable_ambiguous_and_non_digest_findings_remain_blocking(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -223,10 +280,10 @@ class SecretScanClassificationTests(unittest.TestCase):
     def test_failure_modes_are_distinct_and_cleanup_always_happens(self):
         with tempfile.TemporaryDirectory() as directory:
             root, scratch = tree(Path(directory))
-            with self.assertRaisesRegex(common.Failure, r"scanner execution error \(exit 2\)"):
+            with self.assertRaisesRegex(common.Failure, r"scanner execution error \(exit 3\)"):
                 ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
-                                runner=lambda argv, **kwargs: common.CommandResult(2, b""))
-            with self.assertRaisesRegex(common.Failure, "scanner configuration or report validation"):
+                                runner=lambda argv, **kwargs: common.CommandResult(3, b""))
+            with self.assertRaisesRegex(common.Failure, r"scanner execution error \(exit 1\)"):
                 ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
                                 runner=lambda argv, **kwargs: common.CommandResult(1, b""))
             with self.assertRaisesRegex(common.Failure, "scanner configuration or report validation"):
@@ -251,7 +308,7 @@ class SecretScanClassificationTests(unittest.TestCase):
             self.assertIn("verified non-secret metadata: 0", str(caught.exception))
             self.assertNotIn("s3cr3t-sentinel-value", str(caught.exception))
 
-    def test_findings_with_exit_zero_or_empty_findings_with_exit_one_fail_closed(self):
+    def test_findings_with_exit_zero_or_empty_findings_with_leak_exit_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             root, scratch = tree(Path(directory))
             payload = [finding(root, "x", 1, "credential", rule="github-pat")]
@@ -260,7 +317,27 @@ class SecretScanClassificationTests(unittest.TestCase):
                                 runner=report_runner(payload, code=0))
             with self.assertRaisesRegex(common.Failure, "scanner configuration or report validation"):
                 ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=report_runner([], code=2))
+            with self.assertRaisesRegex(common.Failure, r"scanner execution error \(exit 1\)"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
                                 runner=report_runner([], code=1))
+
+    def test_partial_scan_with_only_verified_metadata_does_not_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            artifact = b"public artifact\n"
+            (root / "data").mkdir()
+            (root / "data/tokenizer.bin").write_bytes(artifact)
+            (root / "metadata").mkdir()
+            (root / "metadata/provenance.json").write_text(
+                '{\n  "data/tokenizer.bin": "' + digest(artifact) + '"\n}\n')
+            payload = [finding(root, "metadata/provenance.json", 2, digest(artifact))]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), self.assertRaisesRegex(
+                    common.Failure, r"scanner execution error \(exit 1\)"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=report_runner(payload, code=1))
+            self.assertEqual(output.getvalue(), "")
 
     def test_private_report_location_permissions_and_clean_gate_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -285,6 +362,7 @@ class SecretScanClassificationTests(unittest.TestCase):
             self.assertFalse(observed["report"].resolve().is_relative_to(root))
             self.assertNotIn("--redact=100", observed["argv"])
             self.assertIn("--report-format", observed["argv"])
+            self.assertEqual(observed["argv"][observed["argv"].index("--exit-code") + 1], "2")
             self.assertEqual(list(scratch.glob("armorer-gitleaks-*")), [])
             self.assertEqual((scratch / "gitleaks.toml").read_text(), "[extend]\nuseDefault = true\n")
             self.assertEqual((scratch / ".gitleaksignore").read_text(), "")
@@ -332,6 +410,9 @@ class RealSecretScanTests(unittest.TestCase):
                                       '"KeyedWrite" = "' + digest(b"not in repository") + '"\n'),
             "credential_alongside_checksum": ("meta/both.json",
                                               '{\n  "file": "x",\n  "api_key": "' + HIGH_ENTROPY + '"\n}\n'),
+            "duplicate_digest_on_line": ("meta/duplicate.json",
+                                         '{\n  "artifact.bin": "' + digest(b"not in repository") +
+                                         '", "api_key": "' + HIGH_ENTROPY + '"\n}\n'),
             "multiple_independent_detections": ("generated/multi.txt",
                                                 "aws=" + AWS_KEY + "\ntoken=" + GITHUB_PAT + "\n"),
             "credential_and_aws_on_one_line": ("src/combined.rs",
@@ -350,6 +431,10 @@ class RealSecretScanTests(unittest.TestCase):
                 if name == "credential_alongside_checksum":
                     content = ('{\n  "data/tokenizer.bin": "' + digest(artifact) +
                                '",\n  "api_key": "' + HIGH_ENTROPY + '"\n}\n')
+                if name == "duplicate_digest_on_line":
+                    (root / "artifact.bin").write_bytes(artifact)
+                    content = ('{\n  "artifact.bin": "' + digest(artifact) +
+                               '", "api_key": "' + digest(artifact) + '"\n}\n')
                 target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content)
@@ -361,7 +446,7 @@ class RealSecretScanTests(unittest.TestCase):
                 expected = 3 if name == "credential_alongside_checksum" else 2
                 self.assertIn(f"verified non-secret metadata: {expected}", message)
                 for value in (GITHUB_PAT, AWS_KEY, HIGH_ENTROPY, "BEGIN RSA PRIVATE KEY",
-                              SYNTHETIC_IDENTIFIER, digest(b"not in repository")):
+                              SYNTHETIC_IDENTIFIER, digest(b"not in repository"), digest(artifact)):
                     self.assertNotIn(value, message)
                     self.assertNotIn(value, output.getvalue())
                 self.assertEqual(list(scratch.glob("armorer-gitleaks-*")), [])
