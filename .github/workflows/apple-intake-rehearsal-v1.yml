@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: brianluby/armorer-workflows
-          ref: 8c5079d915068c058a8b814d22b1987dcfa6b005
+          ref: 519af57c270e37cae37d543f3117baaba3793ef3
           path: fixture-runtime-controls
           persist-credentials: false
       - name: Install exact fixture compiler
