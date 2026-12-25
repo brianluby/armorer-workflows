@@ -91,9 +91,98 @@ class SecretScanClassificationTests(unittest.TestCase):
                     ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
                                     runner=report_runner(findings))
                 self.assertIn("no blocking findings", output.getvalue())
+                self.assertIn("raw detections: 4", output.getvalue())
                 self.assertIn("verified non-secret metadata: 4", output.getvalue())
                 for value in (digest(migration), digest(second), digest(log), digest(artifact)):
                     self.assertNotIn(value, output.getvalue())
+
+    def test_non_directory_alternate_does_not_hide_a_unique_checksum(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            (root / "meta/data").mkdir(parents=True)
+            (root / "meta/data/item").write_bytes(b"known bytes")
+            (root / "data").write_bytes(b"not a directory")
+            (root / "other").mkdir()
+            (root / "other/item").write_bytes(b"other bytes")
+            (root / "meta/other").write_bytes(b"not a directory")
+            values = {"data/item": digest(b"known bytes"), "other/item": digest(b"other bytes")}
+            (root / "meta/map.json").write_text(json.dumps(values, indent=2))
+            payload = [finding(root, "meta/map.json", n, value) for n, value in enumerate(values.values(), 2)]
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
+            self.assertIn("verified non-secret metadata: 2", output.getvalue())
+
+    def test_ambiguous_paths_and_partial_digest_values_stay_blocking(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            data = b"known bytes"
+            value = digest(data)
+            (root / "meta").mkdir()
+            (root / "meta/item").write_bytes(data)
+            (root / "item").write_bytes(b"different")
+            (root / "data").mkdir()
+            (root / "data/file").write_bytes(data)
+            (root / "meta/file").symlink_to(root / "data/file")
+            (root / "alias").symlink_to(root / "data")
+            for key, suffix in (("item", ""), ("file", ""), ("alias/file", ""),
+                                ("data//file", ""), ("./data/file", ""), ("data/file/", ""),
+                                ("data/file", "-not-a-digest")):
+                with self.subTest(key=key, suffix=suffix):
+                    (root / "meta/map.json").write_text(json.dumps({key: value + suffix}))
+                    payload = [finding(root, "meta/map.json", 1, value)]
+                    with self.assertRaisesRegex(common.Failure, "1 blocking finding"):
+                        ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
+
+    def test_untrusted_source_aliases_cannot_confer_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            (root / "artifact").write_bytes(b"known bytes")
+            value = digest(b"known bytes")
+            (root / "data").mkdir()
+            (root / "data/map.json").write_text(json.dumps({"artifact": value}))
+            (root / "link").symlink_to(root / "data")
+            (root / "alias").symlink_to(root / "data/map.json")
+            for path in ("alias", "link/map.json", "data/../data/map.json", "data//map.json"):
+                with self.subTest(path=path):
+                    item = finding(root, "data/map.json", 1, value)
+                    item["File"] = f"{root}/{path}"
+                    with self.assertRaisesRegex(common.Failure, "report validation"):
+                        ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner([item]))
+                    self.assertFalse(list(scratch.glob("armorer-gitleaks-*")))
+
+    def test_incomplete_basename_search_does_not_prove_uniqueness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            (root / "data").mkdir()
+            (root / "data/item").write_bytes(b"known bytes")
+            value = digest(b"known bytes")
+            (root / "map.json").write_text(json.dumps({"item": value}))
+            (root / "unreadable").mkdir()
+            scan = os.scandir
+
+            def partial(path):
+                if isinstance(path, (str, Path)) and Path(path) == root / "unreadable":
+                    raise PermissionError("unavailable")
+                return scan(path)
+
+            with patch.object(os, "scandir", side_effect=partial), self.assertRaisesRegex(
+                    common.Failure, "1 blocking finding"):
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=report_runner([finding(root, "map.json", 1, value)]))
+
+    def test_locations_never_echo_other_verified_detections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            (root / "item").write_bytes(b"public")
+            value = digest(b"public")
+            (root / "map.json").write_text(json.dumps({"item": value}))
+            payload = [finding(root, "map.json", 1, value), finding(root, value, 1, HIGH_ENTROPY)]
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
+            self.assertNotIn(value, str(caught.exception))
+            self.assertIn("verified non-secret metadata: 1", str(caught.exception))
+            self.assertIn("1 blocking finding", str(caught.exception))
 
     def test_duplicate_digest_occurrence_cannot_claim_metadata_for_credential(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -260,6 +349,8 @@ class SecretScanClassificationTests(unittest.TestCase):
             root, scratch = tree(Path(directory))
             malformed = [
                 b"{not json",
+                b"[" * 1500 + b"]" * 1500,
+                json.dumps([dict(finding(root, "x", 1, "s"), Entropy=float("nan"))]).encode(),
                 b'[{"RuleID": "github-pat", "RuleID": "github-pat", "File": "/x", "StartLine": 1, "Secret": "s"}]',
                 json.dumps([{"RuleID": "bad rule id", "File": str(root / "x"), "StartLine": 1,
                              "Secret": "s"}]).encode(),
@@ -450,6 +541,31 @@ class RealSecretScanTests(unittest.TestCase):
                     self.assertNotIn(value, message)
                     self.assertNotIn(value, output.getvalue())
                 self.assertEqual(list(scratch.glob("armorer-gitleaks-*")), [])
+
+    def test_real_mixed_evidence_requires_independent_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            self.write_verified_metadata(root)
+            (root / "types.rs").write_text("pub struct Keyed;\npub struct ApiKey;\n")
+            (root / "snapshot.toml").write_text(
+                '"types.rs::Keyed" = "' + digest(b"struct Keyed") + '"\n'
+                '"types.rs::ApiKey" = "' + digest(b"struct ApiKey") + '"\n')
+            (root / "history.json").write_text(json.dumps({
+                name: digest(name.encode()) for name in ("tokens_map.json", "tokenizer.json", "tokenizer_config.json")
+            }, indent=2))
+            (root / "corpus.json").write_text(json.dumps({"key": "pk_" + "synthetic_v2_run"}, indent=2))
+            (root / ".armorer").mkdir()
+            (root / ".armorer/approvals.json").write_text('{"allow": ["*"]}')
+            with self.assertRaises(common.Failure) as caught:
+                self.scan(root, scratch)
+            message = str(caught.exception)
+            self.assertIn("raw detections: 8", message)
+            self.assertIn("verified non-secret metadata: 2", message)
+            self.assertIn("6 blocking finding(s) (generic-api-key=6)", message)
+            for location in ("snapshot.toml:1", "snapshot.toml:2", "history.json:2", "history.json:3",
+                             "history.json:4", "corpus.json:2"):
+                self.assertIn(location, message)
+            self.assertFalse(list(scratch.glob("armorer-gitleaks-*")))
 
     def test_real_scanner_ignores_repository_suppression_controls(self):
         with tempfile.TemporaryDirectory() as directory:

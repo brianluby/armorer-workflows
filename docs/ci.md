@@ -130,18 +130,44 @@ interruption and timeout. Process output is captured and never printed; only gat
 names, sanitized counts, rule identifiers and repository-relative locations
 appear. Secret values and matched source lines are never emitted or uploaded.
 
-A `generic-api-key` finding is classified as non-secret metadata only when its
-value is a 64-character lowercase SHA-256 digest and the quoted key on that line
-names a regular, non-symlink file inside the checkout whose actual SHA-256 equals
-the value. Sibling-relative, root-relative and uniquely matched basename paths are
-accepted; multiple independent findings on the same line, all other rules,
-unverifiable or ambiguous digests, plain identifiers and digest-shaped credentials
-that do not verify against the named file remain blocking. Caller scanner config,
-ignore files and inline annotations remain ineffective. Failure categories
-distinguish blocking findings (with counts, rules and locations), scanner execution
-errors, configuration/report validation errors and timeouts. Full Git history
-scanning and online-only Zizmor audits remain explicit follow-ups; passing these
-scanners is not proof that no secret or workflow vulnerability exists.
+### Investigate a secret-scan failure
+
+For a complete scan, raw detections equal verified non-secret metadata plus
+blocking findings. Only the latter have displayed locations (at most 20).
+Scanner execution errors, timeouts and invalid or inconsistent reports fail
+separately. Resolve the scanner failure before drawing conclusions about the
+contents. Full Git history scanning and online-only Zizmor audits are outside
+this gate. Passing is not proof that no secret or workflow vulnerability exists.
+
+Only a single `generic-api-key` detection on a line can qualify. Its exact value
+must appear once as a lowercase SHA-256 digest assigned to a quoted file path.
+The runtime recomputes the digest from a regular file inside the checkout. Use
+an unambiguous sibling-relative or root-relative path, or a unique basename
+when neither resolves. Conflicting candidates, symlinks, path aliases,
+mismatches and incomplete searches cannot establish a checksum. Keep source
+and artifacts stable during scanning. This verifies bytes, not provenance.
+
+Semantic fingerprints of selected code, digests of unavailable external
+artifacts and synthetic identifiers remain blocking. A generator, file type,
+fixture location or field name cannot prove a value is safe. There is **no
+scanner approval mechanism**: no record to create, expire, renew or revoke.
+Advisory exceptions, managed files, local scanner configuration, ignore files,
+inline comments and PR reviews cannot waive a finding.
+
+Inspect the reported location privately. Rotate exposed credentials and remove
+them from source. For a legitimate local checksum, check the exact file bytes
+and path. For other evidence, retain the original contract, corpus or historical
+record and escalate the rule, location and non-secret rationale to maintainers.
+Never post the match, a possible credential's hash or the raw report. Do not
+run consumer generators as proof or fetch missing artifacts. Keep the check
+blocking until independent verification is supported.
+
+These rules describe this runtime revision. Existing pins do not change. Adopt
+changes through a separately reviewed Armorer catalog upgrade. Check nested CI
+pins independently. A reviewed rollback restores the earlier behavior; it does
+not approve findings. Protect required workflow revisions outside the PR.
+
+### Tool installation
 
 Cargo-deny 0.20.2 and the scanner distributions are pinned by URL and SHA-256 in
 `pins/tools.json` for all three native platforms. Downloads are bounded and checked
