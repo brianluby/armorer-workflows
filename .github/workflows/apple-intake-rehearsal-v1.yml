@@ -50,7 +50,7 @@ jobs:
           from pathlib import Path
           controls = Path.cwd() / "fixture-runtime-controls/armorer_runtime/common.py"
           assert controls.is_file() and not controls.is_symlink()
-          assert hashlib.sha256(controls.read_bytes()).hexdigest() == "caff29c7ae2e9b98d5ac135db1bba3a75a9a179ae865f3ad4b0b95ba4f86f25f"
+          assert hashlib.sha256(controls.read_bytes()).hexdigest() == "22db938422e365bdb36bd5f9df4f0bcdd3b138469e8b41f4751427682ff526ec"
           spec = importlib.util.spec_from_file_location("fixed_intake_controls", controls)
           fixed = importlib.util.module_from_spec(spec)
           sys.modules[spec.name] = fixed

@@ -19,9 +19,9 @@ AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
 HIGH_ENTROPY = "".join(("Zx9Yw8Vu7Ts6Rq5Po4Nm", "3Lk2Ji1Hg0Fe"))
 BEARER = "curl -H 'Authorization: Bearer " + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6" + "' https://example.invalid"
 SYNTHETIC_IDENTIFIER = "pk_" + "pydantic_v2_perf"
-PRIVATE_KEY = "".join(("-----BEGIN RSA PRIVATE KEY-----\n",
+PRIVATE_KEY = "".join(("-----BEGIN " + "RSA PRIVATE KEY-----\n",
                        "MIIfakekeymaterialbW9yZWZha2VrZXltYXRlcmlhbA==c3ludGhldGlj\n",
-                       "-----END RSA PRIVATE KEY-----\n"))
+                       "-----END " + "RSA PRIVATE KEY-----\n"))
 
 
 def digest(data: bytes) -> str:
