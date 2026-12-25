@@ -61,10 +61,13 @@ class SecretScanClassificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root, scratch = tree(Path(directory))
             migration = b"migration bytes\n"
+            second = b"019 migration bytes\n"
             (root / "crates/migrations").mkdir(parents=True)
             (root / "crates/migrations/005_fts_porter_tokenizer.sql").write_bytes(migration)
+            (root / "crates/migrations/019_choice_tokens.sql").write_bytes(second)
             (root / "contract-snapshot.toml").write_text(
-                '[migrations]\n"005_fts_porter_tokenizer.sql" = "' + digest(migration) + '"\n')
+                '[migrations]\n"005_fts_porter_tokenizer.sql" = "' + digest(migration) +
+                '"\n"019_choice_tokens.sql" = "' + digest(second) + '"\n')
             log = b"evaluation log\n"
             (root / "evidence").mkdir()
             (root / "evidence/set-api-green.log").write_bytes(log)
@@ -78,6 +81,7 @@ class SecretScanClassificationTests(unittest.TestCase):
                 '{\n  "data/tokenizer.bin": "' + digest(artifact) + '"\n}\n')
             findings = [
                 finding(root, "contract-snapshot.toml", 2, digest(migration)),
+                finding(root, "contract-snapshot.toml", 3, digest(second)),
                 finding(root, "evidence/provenance.json", 2, digest(log)),
                 finding(root, "metadata/provenance.json", 2, digest(artifact)),
             ]
@@ -87,8 +91,8 @@ class SecretScanClassificationTests(unittest.TestCase):
                     ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
                                     runner=report_runner(findings))
                 self.assertIn("no blocking findings", output.getvalue())
-                self.assertIn("verified non-secret metadata: 3", output.getvalue())
-                for value in (digest(migration), digest(log), digest(artifact)):
+                self.assertIn("verified non-secret metadata: 4", output.getvalue())
+                for value in (digest(migration), digest(second), digest(log), digest(artifact)):
                     self.assertNotIn(value, output.getvalue())
 
     def test_unverifiable_ambiguous_and_non_digest_findings_remain_blocking(self):
@@ -335,14 +339,17 @@ class RealSecretScanTests(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             root, scratch = tree(Path(directory))
-            self.write_verified_metadata(root)
+            artifact = self.write_verified_metadata(root)
             output = self.scan(root, scratch)
             self.assertIn("no blocking findings", output)
             self.assertIn("verified non-secret metadata: 2", output)
         for name, (relative, content) in cases.items():
             with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
                 root, scratch = tree(Path(directory))
-                self.write_verified_metadata(root)
+                artifact = self.write_verified_metadata(root)
+                if name == "credential_alongside_checksum":
+                    content = ('{\n  "data/tokenizer.bin": "' + digest(artifact) +
+                               '",\n  "api_key": "' + HIGH_ENTROPY + '"\n}\n')
                 target = root / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content)
@@ -351,6 +358,8 @@ class RealSecretScanTests(unittest.TestCase):
                     ci.scan_secrets(root, self.binary, scratch)
                 message = str(caught.exception)
                 self.assertIn("blocking finding(s)", message)
+                expected = 3 if name == "credential_alongside_checksum" else 2
+                self.assertIn(f"verified non-secret metadata: {expected}", message)
                 for value in (GITHUB_PAT, AWS_KEY, HIGH_ENTROPY, "BEGIN RSA PRIVATE KEY",
                               SYNTHETIC_IDENTIFIER, digest(b"not in repository")):
                     self.assertNotIn(value, message)
