@@ -18,7 +18,7 @@ GITHUB_PAT = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
 AWS_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"
 HIGH_ENTROPY = "".join(("Zx9Yw8Vu7Ts6Rq5Po4Nm", "3Lk2Ji1Hg0Fe"))
 BEARER = "curl -H 'Authorization: Bearer " + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6" + "' https://example.invalid"
-SYNTHETIC_IDENTIFIER = "pk_" + "pydantic_v2_perf"
+SYNTHETIC_IDENTIFIER = "pk_" + "synthetic_v2_run"
 PRIVATE_KEY = "".join(("-----BEGIN " + "RSA PRIVATE KEY-----\n",
                        "MIIfakekeymaterialbW9yZWZha2VrZXltYXRlcmlhbA==c3ludGhldGlj\n",
                        "-----END " + "RSA PRIVATE KEY-----\n"))
@@ -459,6 +459,122 @@ class SecretScanClassificationTests(unittest.TestCase):
             self.assertEqual((scratch / ".gitleaksignore").read_text(), "")
 
 
+class RustItemTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root, self.scratch = tree(Path(temporary.name))
+        self.source = self.root / "items.rs"
+        self.source.write_text("pub struct Key { pub arg: String, }\n")
+        self.value = digest(b"pub struct Key { pub arg : String , }")
+        self.claim = f'"items.rs::Key" = "{self.value}"\n'
+        self.snapshot = self.root / "claims.toml"
+        self.snapshot.write_text("[wire]\n" + self.claim)
+        self.item = finding(self.root, self.snapshot.name, 2, self.value)
+
+    def scan(self, *items):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            ci.scan_secrets(self.root, Path("/trusted/gitleaks"), self.scratch,
+                            runner=report_runner(items or [self.item]))
+        return output.getvalue()
+
+    def test_canonical_claim_and_changed_source(self):
+        self.assertIn("verified non-secret metadata: 1", self.scan())
+        self.source.write_text("/// text\npub struct Key {\n/// more\n pub arg : String,}\n")
+        self.assertIn("verified non-secret metadata: 1", self.scan())
+        for source in ("pub struct Key { pub arg: bool, }", "pub struct Key { pub arg: String, } struct Key;",
+                       "pub struct Key { pub arg: String, } type Key = u8;", "mod nested { pub struct Key { pub arg: String, } }",
+                       "pub struct Key { pub arg: String, } fn broken("):
+            self.source.write_text(source)
+            with self.assertRaisesRegex(common.Failure, "1 blocking finding"):
+                self.scan()
+
+    def test_interleaved_checksums_and_wire_claims_keep_the_right_blockers(self):
+        (self.root / "file").write_bytes(b"artifact")
+        checksum = digest(b"artifact")
+        self.snapshot.write_text(f'"file" = "{checksum}"\n[wire]\n' + self.claim +
+                                 f'"items.rs::Other" = "{digest(b"wrong")}"\n')
+        (self.root / "other").write_text(f'token = "{GITHUB_PAT}"\n')
+        items = [finding(self.root, self.snapshot.name, 1, checksum),
+                 finding(self.root, "other", 1, GITHUB_PAT, "github-pat"),
+                 dict(self.item, StartLine=3),
+                 finding(self.root, self.snapshot.name, 4, digest(b"wrong"))]
+        for order in (items, items[::-1]):
+            with self.assertRaises(common.Failure) as caught:
+                self.scan(*order)
+            message = str(caught.exception)
+            self.assertIn("2 blocking finding(s)", message)
+            self.assertIn("verified non-secret metadata: 2", message)
+            self.assertIn("claims.toml:4[generic-api-key]", message)
+            self.assertIn("other:1[github-pat]", message)
+
+    def test_exact_wire_occurrence_only(self):
+        for text in ("[other]\n" + self.claim, "[wire]\n" + self.claim * 2,
+                     "[wire]\n" + self.claim + "[other]\n" + self.claim,
+                     "[wire]\n" + self.claim + f'other = "\\u00{ord(self.value[0]):02x}{self.value[1:]}"\n',
+                     "[wire]\n" + self.claim.rstrip() + " # comment\n",
+                     "[wire]\n" + self.claim.replace(self.value, digest(b"substitution")),
+                     "text = '''\n" + self.claim + "'''\n[wire]\n" + self.claim,
+                     "[wire]\n" + self.claim + "[unclosed\n",
+                     "[wire]\n" + self.claim.replace("items.rs", "./items.rs"),
+                     "[wire]\n" + self.claim.replace("items.rs", "../items.rs"),
+                     "[wire]\n" + self.claim.replace("items.rs", str(self.source)),
+                     "[wire]\n" + self.claim.replace("items.rs", "missing/items.rs")):
+            self.snapshot.write_text(text)
+            with self.assertRaisesRegex(common.Failure, "1 blocking finding"):
+                self.scan()
+        self.snapshot.write_text("[wire]\n" + self.claim)
+        with self.assertRaisesRegex(common.Failure, "2 blocking finding"):
+            self.scan(self.item, self.item)
+        with self.assertRaisesRegex(common.Failure, "1 blocking finding"):
+            self.scan(dict(self.item, RuleID="another-rule"))
+        self.source.rename(self.root / "other.rs")
+        self.source.symlink_to("other.rs")
+        with self.assertRaisesRegex(common.Failure, "1 blocking finding"):
+            self.scan()
+
+    def test_linked_or_oversized_inputs_and_ambiguous_documents(self):
+        for path in (self.source, self.snapshot):
+            other = self.root / "alias"
+            other.hardlink_to(path)
+            with self.assertRaisesRegex(common.Failure, "1 blocking finding"):
+                self.scan()
+            other.unlink()
+            original = path.read_bytes()
+            path.write_bytes(original + b" " * common.MAX_INPUT)
+            with self.assertRaisesRegex(common.Failure, "1 blocking finding"):
+                self.scan()
+            path.write_bytes(original)
+        (self.root / "alias").symlink_to(self.root, target_is_directory=True)
+        self.snapshot.write_text("[wire]\n" + self.claim.replace("items.rs", "alias/items.rs"))
+        with self.assertRaisesRegex(common.Failure, "1 blocking finding"):
+            self.scan()
+
+    def test_too_many_claims_fail_closed(self):
+        self.snapshot.write_text("[wire]\n" + self.claim * 130)
+        with patch.object(ci, "_matched_line", wraps=ci._matched_line) as read_line, \
+                self.assertRaisesRegex(common.Failure, "claim limit"):
+            self.scan(*(dict(self.item, StartLine=n) for n in range(2, 132)))
+        self.assertEqual(read_line.call_count, 129)
+
+    def test_malformed_wire_digest_blocks(self):
+        value = self.value[:-1]
+        self.snapshot.write_text("[wire]\n" + self.claim.replace(self.value, value))
+        with self.assertRaisesRegex(common.Failure, "1 blocking finding"):
+            self.scan(dict(self.item, Secret=value))
+
+    def test_helper_failure_never_leaks_input_or_disables_scanning(self):
+        import subprocess
+        for failure in (OSError(self.value), subprocess.TimeoutExpired("private", 1),
+                        subprocess.CompletedProcess([], 1, b"1"), subprocess.CompletedProcess([], 0, b""),
+                        subprocess.CompletedProcess([], 0, b"11"), subprocess.CompletedProcess([], 0, b"?")):
+            with patch("armorer_runtime.scan_rust.subprocess.run", side_effect=[failure]), \
+                    self.assertRaisesRegex(common.Failure, "Rust item verifier") as caught:
+                self.scan()
+            self.assertNotIn(self.value, str(caught.exception))
+            self.assertFalse(list(self.scratch.glob("armorer-gitleaks-*")))
+
 @unittest.skipUnless(os.environ.get("ARMORER_TEST_TOOLS"), "requires reviewed native tool binaries")
 class RealSecretScanTests(unittest.TestCase):
     binary = Path(os.environ.get("ARMORER_TEST_TOOLS", "")) / "gitleaks"
@@ -542,6 +658,22 @@ class RealSecretScanTests(unittest.TestCase):
                     self.assertNotIn(value, output.getvalue())
                 self.assertEqual(list(scratch.glob("armorer-gitleaks-*")), [])
 
+    def test_real_rust_fingerprints_do_not_clear_adjacent_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            (root / "types.rs").write_text("pub struct ApiKey;\npub enum Keyed { Ready, }\n")
+            fields = {"types.rs::ApiKey": digest(b"pub struct ApiKey ;"),
+                      "types.rs::Keyed": digest(b"pub enum Keyed { Ready , }")}
+            snapshot = root / "snapshot.toml"
+            snapshot.write_text("[wire]\n" + "".join(f'"{k}" = "{v}"\n' for k, v in fields.items()))
+            self.assertIn("verified non-secret metadata: 2", self.scan(root, scratch))
+            snapshot.write_text(snapshot.read_text() + f'token = "{GITHUB_PAT}"\n')
+            with self.assertRaises(common.Failure) as caught:
+                self.scan(root, scratch)
+            self.assertIn("1 blocking finding(s) (github-pat=1)", str(caught.exception))
+            self.assertIn("verified non-secret metadata: 2", str(caught.exception))
+            self.assertNotIn(GITHUB_PAT, str(caught.exception))
+
     def test_real_mixed_evidence_requires_independent_verification(self):
         with tempfile.TemporaryDirectory() as directory:
             root, scratch = tree(Path(directory))
@@ -553,7 +685,7 @@ class RealSecretScanTests(unittest.TestCase):
             (root / "history.json").write_text(json.dumps({
                 name: digest(name.encode()) for name in ("tokens_map.json", "tokenizer.json", "tokenizer_config.json")
             }, indent=2))
-            (root / "corpus.json").write_text(json.dumps({"key": "pk_" + "synthetic_v2_run"}, indent=2))
+            (root / "corpus.json").write_text(json.dumps({"key": SYNTHETIC_IDENTIFIER}, indent=2))
             (root / ".armorer").mkdir()
             (root / ".armorer/approvals.json").write_text('{"allow": ["*"]}')
             with self.assertRaises(common.Failure) as caught:

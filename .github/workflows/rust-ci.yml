@@ -138,6 +138,9 @@ jobs:
           common.run(["rustup", "toolchain", "install", "1.95.0", "--profile", "minimal"], cwd=Path.cwd())
           env = common.cargo_environment("1.95.0", home, scratch / "armorer-validator-target")
           common.run(["cargo", "build", "--locked", "--manifest-path", str(Path.cwd().parent / "validator-source" / "Cargo.toml")], cwd=Path.cwd(), env=env)
+          verifier = Path.cwd() / "rust-item"
+          env["CARGO_TARGET_DIR"] = str(verifier / "target")
+          common.run(["cargo", "build", "--release", "--locked"], cwd=verifier, env=env)
           PY
       - name: Checkout caller source without retained credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

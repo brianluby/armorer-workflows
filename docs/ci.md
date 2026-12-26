@@ -147,8 +147,33 @@ when neither resolves. Conflicting candidates, symlinks, path aliases,
 mismatches and incomplete searches cannot establish a checksum. Keep source
 and artifacts stable during scanning. This verifies bytes, not provenance.
 
-Semantic fingerprints of selected code, digests of unavailable external
-artifacts and synthetic identifiers remain blocking. A generator, file type,
+### Rust declaration fingerprints (`rust-item-sha256-v1`)
+
+A second independent proof covers literal TOML `[wire]` assignments such as
+`"src/types.rs::Message"` with a double-quoted lowercase SHA-256. Use one
+assignment per line without escapes or trailing comments, no repeated value,
+and no multiline strings in the document. The selector names one top-level
+struct or enum in that exact root-relative `.rs` file. Both inputs must be
+regular single-link UTF-8 files of at most 1 MiB, with no symlinks. More than
+128 candidate claims per scan fails the gate.
+
+The trusted verify job builds the locked `rust-item/` helper with Rust 1.95.0
+before caller checkout. It parses the file without compiling it or expanding
+macros. It removes `doc` attributes from the declaration, variants and fields,
+preserves other supported attributes and order, and hashes the UTF-8 token
+display without selector or final newline. The profile locks `syn` 2.0.117,
+`quote` 1.0.45 and `proc-macro2` 1.0.106. Requalify any printer change against
+the golden examples. Development CI audits the helper's own lockfile and
+license policy (including Unicode-3.0 for `unicode-ident`), not caller policy.
+
+Only bounded inputs and match bits cross private pipes. Helper errors fail the
+gate. A doc comment edit normally preserves the proof. A changed declaration
+requires normal project review of the snapshot. Ambiguous names, conditional
+targets, raw `doc` attributes and unsupported bindings remain blocking. This
+proves a syntactic relationship, not type resolution or wire compatibility.
+
+Other semantic fingerprints, digests of unavailable external artifacts
+and synthetic identifiers remain blocking. A generator, file type,
 fixture location or field name cannot prove a value is safe. There is **no
 scanner approval mechanism**: no record to create, expire, renew or revoke.
 Advisory exceptions, managed files, local scanner configuration, ignore files,
@@ -178,6 +203,8 @@ to compile, so its reviewed native binary avoids changing the consumer toolchain
 
 ## Verification and recovery
 
+Build the helper in a clean trusted workflows checkout using its default target:
+`cargo +1.95.0 build --locked --release --manifest-path rust-item/Cargo.toml`.
 Run `python3 -m unittest discover -s tests -p 'tests_*.py'` for boundary tests.
 Set `ARMORER_TEST_TOOLS` to a directory of verified native tools to enable real
 scanner failures, including real Gitleaks classification and trust-boundary

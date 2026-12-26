@@ -150,6 +150,7 @@ SECRET_KEY = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
 MAX_SECRET_REPORT = 8 * 1024 * 1024
 MAX_SECRET_FINDINGS = 100000
 MAX_SECRET_LINE = 64 * 1024
+MAX_RUST_CLAIMS = 128
 
 
 def _regular_inside(root: Path, path: Path) -> bool:
@@ -322,23 +323,29 @@ def _classify_secrets(root: Path, findings: list[dict]) -> tuple[int, list[dict]
     for finding in findings:
         location = (finding["path"], finding["line"])
         counts[location] = counts.get(location, 0) + 1
-    verified = 0
     blocking = []
     cache = {}
+    documents = {}
+    rust_claims = 0
     for finding in findings:
-        accepted = False
         if (finding["source"] is not None and finding["rule"] == SECRET_RULE and
                 SECRET_DIGEST.fullmatch(finding["secret"]) and
                 counts[(finding["path"], finding["line"])] == 1):
             line = _matched_line(finding["source"], finding["line"])
             key = _claimed_path(line, finding["secret"]) if line is not None else None
-            if key is not None and _verified_digest(root, finding["source"], key, finding["secret"], cache):
-                accepted = True
-        if accepted:
-            verified += 1
-        else:
-            blocking.append(finding)
-    return verified, blocking
+            if key is not None:
+                if _verified_digest(root, finding["source"], key, finding["secret"], cache):
+                    continue
+            elif line is not None and finding["path"].endswith(".toml") and ".rs::" in line:
+                rust_claims += 1
+                require(rust_claims <= MAX_RUST_CLAIMS, "secret scan failed: Rust item verifier claim limit exceeded")
+                documents.setdefault(finding["path"], {})[len(blocking)] = (line, finding["secret"])
+        blocking.append(finding)
+    if documents:
+        from . import scan_rust
+        verified = scan_rust.proofs(root, documents)
+        blocking = [item for index, item in enumerate(blocking) if index not in verified]
+    return len(findings) - len(blocking), blocking
 
 
 def _safe_path(value: str) -> str:
