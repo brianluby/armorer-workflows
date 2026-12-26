@@ -7,6 +7,12 @@ their own reusable workflow repository and full SHA from GitHub's job context,
 then check out the trusted runtime at that exact commit. GitHub installations
 without that context fail closed. Caller checkouts do not retain credentials.
 
+The bootstrap builder pins its nested CI to [the reviewed C1 revision](https://github.com/brianluby/armorer-workflows/commit/924c7ee613f14ec80aa9e0a73088ac4874087e3a).
+It verifies [Rust declaration fingerprints](ci.md#rust-declaration-fingerprints-rust-item-sha256-v1)
+before building. The caller and `armorer.lock` must pin the **builder** revision,
+not that nested CI revision. Existing catalog pins and the separate v2 and v3
+builder entry points do not change.
+
 The caller's root `armorer.toml` selects packages, binaries, target triples and
 feature sets. The SHA-pinned Armorer CLI validates it before the runtime
 rederives the matrix. `.armorer/ci-policy.toml` is required by the preceding CI
@@ -146,12 +152,13 @@ output for the Rust reader's explicit interoperability test. Those receipts
 record unsigned output and synthetic fixture run 17/attempt 2. They do not
 establish platform attestation or release acceptance.
 
-The repository's synthetic rehearsal callers select the same exact candidate
-runtime commit for both v1 and v2, with the matching workflow pin in its fixture
-lock. They exercise all nine profile/target selections through the actual
-reusable workflows, with separate artifact namespaces. This is an explicit
-development-fixture pin change, not accepted adopter catalog migration. These
-jobs have read-only repository permission and produce unsigned evidence only.
+The v1 and v2 synthetic rehearsal callers pin the same runtime commit as the
+fixture lock. They test that revision, not the current PR head. To exercise a
+new nested CI pin, move the rehearsal callers and fixture lock together to the
+reviewed builder commit in a separate change. This does not migrate adopter
+catalogs. The rehearsals exercise all nine profile/target selections with
+separate artifact namespaces, read-only repository permission and unsigned
+evidence only.
 
 Failed commands terminate their Unix process group and clean temporary build
 directories. A failed attempt publishes no release. Retry in a fresh workflow
