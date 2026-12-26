@@ -3,18 +3,17 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
-use syn::{Attribute, Fields, GenericParam, Generics, Ident, Item, UseTree};
+use syn::{Attribute, Fields, ForeignItem, GenericParam, Generics, Ident, Item, UseTree};
 
 const MAX_SOURCE: usize = 1 << 20;
 const MAX_CLAIMS: usize = 128;
 const MAX_NAME: usize = 128;
 const MAX_FRAME: usize = MAX_CLAIMS * (MAX_NAME + 1 + 64 + 1) + 1 + MAX_SOURCE;
 
-fn conditional(attrs: &[Attribute]) -> bool {
-    attrs
-        .iter()
-        .filter_map(|a| a.path().get_ident())
-        .any(|id| id == "cfg" || id == "cfg_attr" || id == "r#cfg" || id == "r#cfg_attr")
+fn unsupported(attrs: &[Attribute]) -> bool {
+    attrs.iter().filter_map(|a| a.path().get_ident()).any(|id| {
+        id == "cfg" || id == "cfg_attr" || id == "r#cfg" || id == "r#cfg_attr" || id == "r#doc"
+    })
 }
 
 fn check_generics(generics: &Generics) -> Option<()> {
@@ -24,7 +23,7 @@ fn check_generics(generics: &Generics) -> Option<()> {
             GenericParam::Type(p) => &p.attrs,
             GenericParam::Const(p) => &p.attrs,
         };
-        if conditional(attrs) {
+        if unsupported(attrs) {
             return None;
         }
     }
@@ -32,8 +31,7 @@ fn check_generics(generics: &Generics) -> Option<()> {
 }
 
 fn strip_docs(attrs: &mut Vec<Attribute>) -> Option<()> {
-    // Do not silently assign raw attributes a different printer profile.
-    if conditional(attrs) || attrs.iter().any(|a| a.path().is_ident("r#doc")) {
+    if unsupported(attrs) {
         return None;
     }
     attrs.retain(|attr| !attr.path().is_ident("doc"));
@@ -121,11 +119,15 @@ fn inspect(source: &[u8], names: &mut Candidates) {
     let Ok(mut file) = syn::parse_file(source) else {
         return;
     };
-    if conditional(&file.attrs)
-        || file
-            .items
-            .iter()
-            .any(|item| matches!(item, Item::Verbatim(_)))
+    if unsupported(&file.attrs)
+        || file.items.iter().any(|item| match item {
+            Item::Verbatim(_) => true,
+            Item::ForeignMod(block) => block
+                .items
+                .iter()
+                .any(|foreign| matches!(foreign, ForeignItem::Verbatim(_))),
+            _ => false,
+        })
     {
         return;
     }
@@ -139,6 +141,16 @@ fn inspect(source: &[u8], names: &mut Candidates) {
             Item::Trait(t) => &t.ident,
             Item::TraitAlias(t) => &t.ident,
             Item::ExternCrate(c) => c.rename.as_ref().map_or(&c.ident, |(_, name)| name),
+            Item::ForeignMod(block) => {
+                for foreign in &block.items {
+                    if let ForeignItem::Type(t) = foreign
+                        && let Some(slot) = candidate(names, &t.ident)
+                    {
+                        *slot = Candidate::Blocked;
+                    }
+                }
+                continue;
+            }
             Item::Use(u) => {
                 block_import(names, &u.tree, None);
                 continue;

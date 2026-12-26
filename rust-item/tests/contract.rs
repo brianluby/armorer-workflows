@@ -125,8 +125,14 @@ fn non_ascii_bindings_and_raw_documentation_are_unsupported() {
         check(&key, &format!("struct Key; {other}"), b"0");
         check(&key, &format!("{other} struct Key;"), b"0");
     }
-    let raw = "# [r#doc (hidden)] struct Key ;";
-    check(&claim("Key", raw), raw, b"0");
+    for raw in [
+        "# [r#doc (hidden)] struct Key ;",
+        "struct Key < # [r#doc (hidden)] T > (T) ;",
+        "enum Key < # [r#doc (hidden)] const N : usize > { A }",
+        "struct Key < # [r#doc (hidden)] 'a > ;",
+    ] {
+        check(&claim("Key", raw), raw, b"0");
+    }
 }
 
 #[test]
@@ -147,11 +153,18 @@ fn ambiguous_names_block_only_the_affected_claim() {
         "use x::{Y as r#A};",
         "use x::A::{self};",
         "extern crate x as A;",
+        "unsafe extern \"C\" { type A; }",
+        "unsafe extern \"C\" { type r#A; }",
     ] {
         check(&claims, &format!("struct A; {other} struct B;"), b"01");
         check(&claims, &format!("{other} struct A; struct B;"), b"01");
     }
     check(&claim("A", "struct r#A ;"), "struct r#A;", b"0");
+    check(
+        &claims,
+        "struct A; unsafe extern \"C\" { fn unrelated(); type C; } struct B;",
+        b"11",
+    );
 }
 
 #[test]
@@ -165,6 +178,7 @@ fn malformed_source_nested_items_and_macro_tokens_are_not_candidates() {
         "// struct A;",
         "type A = u8;",
         "struct A; type A;",
+        "struct A; unsafe extern \"C\" { type A = u8; } struct B;",
     ] {
         check(&claims, source, b"00");
     }
