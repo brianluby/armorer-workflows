@@ -276,6 +276,24 @@ jobs:
 
     @unittest.skipUnless(os.environ.get("ARMORER_TEST_TOOLS") and os.environ.get("ARMORER_TEST_NETWORK") == "1",
                          "requires reviewed binaries and public advisory feed access")
+    def test_real_rust_item_dependency_policy(self):
+        binary = Path(os.environ["ARMORER_TEST_TOOLS"]) / "cargo-deny"
+        root = Path(__file__).resolve().parent.parent / "rust-item"
+        name = "armorer-rust-item"
+        manifest = common.read_input(root, "Cargo.toml")
+        plan = {"workspace": {"packages": [{"name": name}], "inputs": {"Cargo.toml": common.sha256(manifest)}}}
+        case = {"package": name, "target": tools.platform_target(), "default_features": True, "features": []}
+        project = common.Project(root, {}, plan, [case])
+        ci.reject_implicit_exceptions(project)
+        with tempfile.TemporaryDirectory(prefix="armorer-verifier-policy-") as directory:
+            scratch = Path(directory)
+            home = scratch / "cargo"
+            home.mkdir()
+            env = common.cargo_environment("1.95.0", home, scratch / "target")
+            ci.run_policy(project, case, ci.load_policy(root), binary, scratch, env)
+
+    @unittest.skipUnless(os.environ.get("ARMORER_TEST_TOOLS") and os.environ.get("ARMORER_TEST_NETWORK") == "1",
+                         "requires reviewed binaries and public advisory feed access")
     def test_real_registry_policy_license_denial_and_stale_advisories(self):
         binary = Path(os.environ["ARMORER_TEST_TOOLS"]) / "cargo-deny"
         fixture = Path(__file__).resolve().parent.parent / "fixtures/ci-workspace"

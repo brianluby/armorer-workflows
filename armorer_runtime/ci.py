@@ -150,23 +150,27 @@ SECRET_KEY = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
 MAX_SECRET_REPORT = 8 * 1024 * 1024
 MAX_SECRET_FINDINGS = 100000
 MAX_SECRET_LINE = 64 * 1024
+MAX_RUST_CLAIMS = 128
 
 
 def _regular_inside(root: Path, path: Path) -> bool:
-    try:
-        relative = path.relative_to(root)
-    except ValueError:
-        return False
+    """Only absence permits another lookup. Never resolve an alias before checking it."""
     candidate = root
-    for part in relative.parts:
+    mode = 0
+    for part in path.relative_to(root).parts:
         candidate = candidate / part
-        if candidate.is_symlink():
+        try:
+            mode = candidate.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
             return False
-    return candidate.is_file()
+        if stat.S_ISLNK(mode):
+            raise ValueError("symlink in scanner path")
+    return stat.S_ISREG(mode)
 
 
 def _secret_report(path: Path, root: Path) -> list[dict]:
-    require(path.is_file() and not path.is_symlink(), "secret scan report missing")
+    require(stat.S_ISREG(path.lstat().st_mode), "secret scan report missing")
+    os.chmod(path, 0o600)
     require(path.stat().st_size <= MAX_SECRET_REPORT, "secret scan report exceeds limit")
 
     def pairs(items):
@@ -176,9 +180,12 @@ def _secret_report(path: Path, root: Path) -> list[dict]:
             result[key] = value
         return result
 
+    def invalid_constant(_):
+        raise Failure("invalid secret scan report")
+
     try:
-        data = json.loads(path.read_bytes(), object_pairs_hook=pairs)
-    except (ValueError, UnicodeError) as error:
+        data = json.loads(path.read_bytes(), object_pairs_hook=pairs, parse_constant=invalid_constant)
+    except (ValueError, RecursionError) as error:
         raise Failure("invalid secret scan report") from error
     require(isinstance(data, list) and len(data) <= MAX_SECRET_FINDINGS, "invalid secret scan report")
     findings = []
@@ -192,11 +199,11 @@ def _secret_report(path: Path, root: Path) -> list[dict]:
                 isinstance(secret, str) and 0 < len(secret) <= 4096,
                 "invalid secret scan report")
         candidate = Path(source)
-        require(candidate.is_absolute(), "invalid secret scan report")
-        resolved = candidate.resolve()
-        require(resolved.is_relative_to(root) and resolved != root, "invalid secret scan report")
-        findings.append({"rule": rule, "path": resolved.relative_to(root).as_posix(),
-                         "source": resolved, "line": line, "secret": secret})
+        require(candidate.is_relative_to(root) and candidate != root and ".." not in candidate.parts and
+                candidate.as_posix() == source, "invalid secret scan report")
+        regular = _regular_inside(root, candidate)
+        findings.append({"rule": rule, "path": candidate.relative_to(root).as_posix(),
+                         "source": candidate if regular else None, "line": line, "secret": secret})
     return findings
 
 
@@ -231,7 +238,14 @@ def _claimed_path(line: str, secret: str) -> str | None:
     if not matches:
         return None
     token = matches[-1]
-    if re.fullmatch(r"\s*(?:=|:)\s*[\"'`]?", prefix[token.end():]) is None:
+    assignment = re.fullmatch(r"\s*(?:=|:)\s*([\"'`]?)", prefix[token.end():])
+    if assignment is None:
+        return None
+    suffix = line[offset + len(secret):]
+    quote = assignment.group(1)
+    if quote and not suffix.startswith(quote):
+        return None
+    if not quote and suffix and suffix[0] not in " \t\r\n,;}]":
         return None
     try:
         key = json.loads('"' + token.group(1) + '"')
@@ -242,7 +256,7 @@ def _claimed_path(line: str, secret: str) -> str | None:
     if any(ord(c) < 32 or ord(c) == 127 for c in key) or "\\" in key or ":" in key:
         return None
     relative = PurePosixPath(key)
-    if relative.is_absolute() or any(part in ("", ".", "..") for part in relative.parts):
+    if not relative.parts or relative.is_absolute() or relative.as_posix() != key or ".." in relative.parts:
         return None
     return key
 
@@ -258,7 +272,11 @@ def _file_digest(path: Path) -> str:
 def _basename_index(root: Path) -> dict[str, list[Path]] | None:
     index = {}
     count = 0
-    for directory, dirnames, filenames in os.walk(root):
+
+    def unavailable(error):
+        raise error
+
+    for directory, dirnames, filenames in os.walk(root, onerror=unavailable):
         dirnames[:] = sorted(entry for entry in dirnames
                              if entry != ".git" and not (Path(directory) / entry).is_symlink())
         for name in filenames:
@@ -266,11 +284,6 @@ def _basename_index(root: Path) -> dict[str, list[Path]] | None:
             if count > 200000:
                 return None
             candidate = Path(directory) / name
-            try:
-                if not stat.S_ISREG(candidate.lstat().st_mode):
-                    continue
-            except OSError:
-                continue
             matches = index.setdefault(name, [])
             if len(matches) < 2:
                 matches.append(candidate)
@@ -279,29 +292,29 @@ def _basename_index(root: Path) -> dict[str, list[Path]] | None:
 
 def _unique_basename(root: Path, name: str, cache: dict) -> Path | None:
     if "index" not in cache:
-        cache["index"] = _basename_index(root)
+        try:
+            cache["index"] = _basename_index(root)
+        except OSError:
+            cache["index"] = None
     index = cache["index"]
     if index is None:
         return None
     matches = index.get(name, [])
-    return matches[0] if len(matches) == 1 else None
+    return matches[0] if len(matches) == 1 and _regular_inside(root, matches[0]) else None
 
 
 def _verified_digest(root: Path, source: Path, key: str, secret: str, cache: dict) -> bool:
-    for candidate in (source.parent / key, root / key):
-        if _regular_inside(root, candidate):
-            try:
-                return _file_digest(candidate) == secret
-            except OSError:
-                return False
-    if len(PurePosixPath(key).parts) != 1:
-        return False
-    match = _unique_basename(root, key, cache)
-    if match is None:
-        return False
     try:
-        return _file_digest(match) == secret
-    except OSError:
+        match = None
+        for candidate in {source.parent / key, root / key}:
+            if _regular_inside(root, candidate):
+                if match is not None:
+                    return False
+                match = candidate
+        if match is None and "/" not in key:
+            match = _unique_basename(root, key, cache)
+        return match is not None and _file_digest(match) == secret
+    except (OSError, ValueError):
         return False
 
 
@@ -310,22 +323,29 @@ def _classify_secrets(root: Path, findings: list[dict]) -> tuple[int, list[dict]
     for finding in findings:
         location = (finding["path"], finding["line"])
         counts[location] = counts.get(location, 0) + 1
-    verified = 0
     blocking = []
     cache = {}
+    documents = {}
+    rust_claims = 0
     for finding in findings:
-        accepted = False
-        if (finding["rule"] == SECRET_RULE and SECRET_DIGEST.fullmatch(finding["secret"]) and
+        if (finding["source"] is not None and finding["rule"] == SECRET_RULE and
+                SECRET_DIGEST.fullmatch(finding["secret"]) and
                 counts[(finding["path"], finding["line"])] == 1):
             line = _matched_line(finding["source"], finding["line"])
             key = _claimed_path(line, finding["secret"]) if line is not None else None
-            if key is not None and _verified_digest(root, finding["source"], key, finding["secret"], cache):
-                accepted = True
-        if accepted:
-            verified += 1
-        else:
-            blocking.append(finding)
-    return verified, blocking
+            if key is not None:
+                if _verified_digest(root, finding["source"], key, finding["secret"], cache):
+                    continue
+            elif line is not None and finding["path"].endswith(".toml") and ".rs::" in line:
+                rust_claims += 1
+                require(rust_claims <= MAX_RUST_CLAIMS, "secret scan failed: Rust item verifier claim limit exceeded")
+                documents.setdefault(finding["path"], {})[len(blocking)] = (line, finding["secret"])
+        blocking.append(finding)
+    if documents:
+        from . import scan_rust
+        verified = scan_rust.proofs(root, documents)
+        blocking = [item for index, item in enumerate(blocking) if index not in verified]
+    return len(findings) - len(blocking), blocking
 
 
 def _safe_path(value: str) -> str:
@@ -333,14 +353,14 @@ def _safe_path(value: str) -> str:
     return cleaned[:240] or "?"
 
 
-def _blocking_message(blocking: list[dict], verified: int) -> str:
+def _blocking_message(blocking: list[dict], findings: list[dict], verified: int) -> str:
     rules = {}
     for item in blocking:
         rules[item["rule"]] = rules.get(item["rule"], 0) + 1
     rule_text = ", ".join(f"{name}={rules[name]}" for name in sorted(rules))
     ordered = sorted(blocking, key=lambda item: (item["path"], item["line"], item["rule"]))
     shown = ordered[:20]
-    secrets = sorted({item["secret"] for item in blocking if item["secret"]}, key=lambda value: (-len(value), value))
+    secrets = sorted({item["secret"] for item in findings}, key=lambda value: (-len(value), value))
 
     def displayed(path: str) -> str:
         for secret in secrets:
@@ -350,8 +370,8 @@ def _blocking_message(blocking: list[dict], verified: int) -> str:
     locations = ", ".join(f"{displayed(item['path'])}:{item['line']}[{item['rule']}]" for item in shown)
     more = f", +{len(ordered) - len(shown)} more" if len(ordered) > len(shown) else ""
     return (f"secret scan failed: {len(blocking)} blocking finding(s) ({rule_text}); "
-            f"verified non-secret metadata: {verified}; locations: {locations}{more}; "
-            "remove or replace the reported value, rotate any exposed credential, and rerun")
+            f"raw detections: {len(findings)}; verified non-secret metadata: {verified}; locations: {locations}{more}; "
+            "investigate privately, rotate any exposed credential, and rerun")
 
 
 def scan_secrets(root: Path, binary: Path, scratch: Path, runner=common.execute) -> None:
@@ -388,16 +408,16 @@ def scan_secrets(root: Path, binary: Path, scratch: Path, runner=common.execute)
         if result.returncode not in (0, 2):
             raise Failure(f"secret scan failed: scanner execution error (exit {result.returncode})")
         try:
-            os.chmod(report, 0o600)
             findings = _secret_report(report, root)
-        except (Failure, OSError) as error:
+        except (Failure, OSError, ValueError) as error:
             raise Failure("secret scan failed: scanner configuration or report validation error") from error
         require((result.returncode == 0) == (not findings),
                 "secret scan failed: scanner configuration or report validation error")
         verified, blocking = _classify_secrets(root, findings)
         if blocking:
-            raise Failure(_blocking_message(blocking, verified))
-        print(f"Armorer CI secret scan: no blocking findings; verified non-secret metadata: {verified}", flush=True)
+            raise Failure(_blocking_message(blocking, findings, verified))
+        print(f"Armorer CI secret scan: no blocking findings; raw detections: {len(findings)}; "
+              f"verified non-secret metadata: {verified}", flush=True)
 
 
 def cargo_commands(case: dict, has_doctests: bool) -> list[list[str]]:

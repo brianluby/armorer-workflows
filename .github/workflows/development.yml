@@ -35,6 +35,13 @@ jobs:
         uses: brianluby/armorer-workflows/.github/actions/test-combined-handoff-v1@1659d9de38a5078bbf067b489f5c0424cb8e7972
       - name: Install exact fixture compiler
         run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
+      - name: Qualify the offline Rust item verifier
+        working-directory: rust-item
+        run: |
+          cargo +1.95.0 fmt -- --check
+          cargo +1.95.0 clippy --locked --all-targets -- -D warnings
+          cargo +1.95.0 test --locked
+          cargo +1.95.0 build --release --locked
       - name: Install reviewed native audit tools
         env:
           TOOL_DIRECTORY: ${{ runner.temp }}/armorer-native-tools

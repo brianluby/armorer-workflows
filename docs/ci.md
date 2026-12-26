@@ -130,18 +130,69 @@ interruption and timeout. Process output is captured and never printed; only gat
 names, sanitized counts, rule identifiers and repository-relative locations
 appear. Secret values and matched source lines are never emitted or uploaded.
 
-A `generic-api-key` finding is classified as non-secret metadata only when its
-value is a 64-character lowercase SHA-256 digest and the quoted key on that line
-names a regular, non-symlink file inside the checkout whose actual SHA-256 equals
-the value. Sibling-relative, root-relative and uniquely matched basename paths are
-accepted; multiple independent findings on the same line, all other rules,
-unverifiable or ambiguous digests, plain identifiers and digest-shaped credentials
-that do not verify against the named file remain blocking. Caller scanner config,
-ignore files and inline annotations remain ineffective. Failure categories
-distinguish blocking findings (with counts, rules and locations), scanner execution
-errors, configuration/report validation errors and timeouts. Full Git history
-scanning and online-only Zizmor audits remain explicit follow-ups; passing these
-scanners is not proof that no secret or workflow vulnerability exists.
+### Investigate a secret-scan failure
+
+For a complete scan, raw detections equal verified non-secret metadata plus
+blocking findings. Only the latter have displayed locations (at most 20).
+Scanner execution errors, timeouts and invalid or inconsistent reports fail
+separately. Resolve the scanner failure before drawing conclusions about the
+contents. Full Git history scanning and online-only Zizmor audits are outside
+this gate. Passing is not proof that no secret or workflow vulnerability exists.
+
+Only a single `generic-api-key` detection on a line can qualify. Its exact value
+must appear once as a lowercase SHA-256 digest assigned to a quoted file path.
+The runtime recomputes the digest from a regular file inside the checkout. Use
+an unambiguous sibling-relative or root-relative path, or a unique basename
+when neither resolves. Conflicting candidates, symlinks, path aliases,
+mismatches and incomplete searches cannot establish a checksum. Keep source
+and artifacts stable during scanning. This verifies bytes, not provenance.
+
+### Rust declaration fingerprints (`rust-item-sha256-v1`)
+
+A second independent proof covers literal TOML `[wire]` assignments such as
+`"src/types.rs::Message"` with a double-quoted lowercase SHA-256. Use one
+assignment per line without escapes or trailing comments, no repeated value,
+and no multiline strings in the document. The selector names one top-level
+struct or enum in that exact root-relative `.rs` file. Both inputs must be
+regular single-link UTF-8 files of at most 1 MiB, with no symlinks. More than
+128 candidate claims per scan fails the gate.
+
+The trusted verify job builds the locked `rust-item/` helper with Rust 1.95.0
+before caller checkout. It parses the file without compiling it or expanding
+macros. It removes `doc` attributes from the declaration, variants and fields,
+preserves other supported attributes and order, and hashes the UTF-8 token
+display without selector or final newline. The profile locks `syn` 2.0.117,
+`quote` 1.0.45 and `proc-macro2` 1.0.106. Requalify any printer change against
+the golden examples. Development CI audits the helper's own lockfile and
+license policy (including Unicode-3.0 for `unicode-ident`), not caller policy.
+
+Only bounded inputs and match bits cross private pipes. Helper errors fail the
+gate. A doc comment edit normally preserves the proof. A changed declaration
+requires normal project review of the snapshot. Ambiguous names, conditional
+targets, raw `doc` attributes and unsupported bindings remain blocking. This
+proves a syntactic relationship, not type resolution or wire compatibility.
+
+Other semantic fingerprints, digests of unavailable external artifacts
+and synthetic identifiers remain blocking. A generator, file type,
+fixture location or field name cannot prove a value is safe. There is **no
+scanner approval mechanism**: no record to create, expire, renew or revoke.
+Advisory exceptions, managed files, local scanner configuration, ignore files,
+inline comments and PR reviews cannot waive a finding.
+
+Inspect the reported location privately. Rotate exposed credentials and remove
+them from source. For a legitimate local checksum, check the exact file bytes
+and path. For other evidence, retain the original contract, corpus or historical
+record and escalate the rule, location and non-secret rationale to maintainers.
+Never post the match, a possible credential's hash or the raw report. Do not
+run consumer generators as proof or fetch missing artifacts. Keep the check
+blocking until independent verification is supported.
+
+These rules describe this runtime revision. Existing pins do not change. Adopt
+changes through a separately reviewed Armorer catalog upgrade. Check nested CI
+pins independently. A reviewed rollback restores the earlier behavior; it does
+not approve findings. Protect required workflow revisions outside the PR.
+
+### Tool installation
 
 Cargo-deny 0.20.2 and the scanner distributions are pinned by URL and SHA-256 in
 `pins/tools.json` for all three native platforms. Downloads are bounded and checked
@@ -152,6 +203,8 @@ to compile, so its reviewed native binary avoids changing the consumer toolchain
 
 ## Verification and recovery
 
+Build the helper in a clean trusted workflows checkout using its default target:
+`cargo +1.95.0 build --locked --release --manifest-path rust-item/Cargo.toml`.
 Run `python3 -m unittest discover -s tests -p 'tests_*.py'` for boundary tests.
 Set `ARMORER_TEST_TOOLS` to a directory of verified native tools to enable real
 scanner failures, including real Gitleaks classification and trust-boundary
