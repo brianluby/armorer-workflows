@@ -1,8 +1,11 @@
 """Source/actor/ref substitutions reject before a source observation; fixtures grant no authority."""
 import base64
+import contextlib
 import copy
 from dataclasses import replace
 import hashlib
+import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -63,36 +66,159 @@ def observe(intent, responses):
 
 class SourceControlTests(unittest.TestCase):
     """Bind source and trigger ancestry to independently authenticated provider observations."""
-    def test_source_readiness_waits_only_for_exact_pending_context_then_requires_active_metadata(self):
-        """Matching queued propagation may wait; readiness never returns until exact active metadata is present."""
+    def _preflight(self, intent, replies, *, stage=1000, delays=(), log_delay=0, error=None):
+        """Advance a synthetic clock for reads, log flushes and poll sleeps."""
+        api = source.SourceGhApi(Path("/inert"), "test-only-token")
+        api._deadline = stage
+        clock = 10
+        reads, sleeps = [], []
+
+        class Log(io.StringIO):
+            def flush(self):
+                nonlocal clock
+                clock += log_delay
+
+        output = Log()
+
+        def read(route):
+            nonlocal clock
+            index = len(reads)
+            reads.append((route, api._deadline))
+            if index < len(delays):
+                clock += delays[index]
+            self.assertLess(index, len(replies), "unexpected source request")
+            reply = replies[index]
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        def sleep(seconds):
+            nonlocal clock
+            sleeps.append(seconds)
+            clock += seconds
+
+        with mock.patch.object(api, "json", side_effect=read), contextlib.redirect_stdout(output), \
+             mock.patch.object(source.time, "time", side_effect=lambda: 110 + clock), \
+             mock.patch.object(source.time, "monotonic", side_effect=lambda: clock), \
+             mock.patch.object(source.time, "sleep", side_effect=sleep):
+            if error:
+                with self.assertRaisesRegex(Failure, error) as raised:
+                    source.wait_for_source(api, intent)
+                self.assertNotIn("private-value", str(raised.exception))
+                self.assertIsNone(raised.exception.__cause__)
+            else:
+                self.assertEqual(source.wait_for_source(api, intent), 100)
+        self.assertEqual(api._deadline, stage)
+        self.assertNotIn("private-value", output.getvalue())
+        events = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertTrue(events, "missing readiness diagnostics")
+        self.assertIn("outcome", events[-1])
+        return reads, sleeps, events
+
+    def test_source_readiness_waits_for_both_routes_and_logs_only_transitions(self):
+        """Neither one-sided ready state can qualify; unchanged polls need no duplicate log record."""
+        intent, responses = fixture()
+        route = "repos/owner/repo/actions/runs/17"
+        active = dict(responses[route], extra="private-value")
+        queued = dict(active, status="queued", run_started_at=None)
+        success = dict(active, status="completed", conclusion="success")
+        reads, sleeps, events = self._preflight(intent, [queued, active, queued, active, active, queued, success, success])
+        self.assertEqual(reads, [(route, 130), (route + "/attempts/1", 130)] * 4)
+        self.assertEqual(sleeps, [2, 2, 2])
+        self.assertEqual(events, [
+            {"state": "source-provider-preflight", "run_id": 17, "run_attempt": 1, "observed_at": observed,
+             "elapsed_ms": elapsed, "latest_status": latest, "attempt_status": attempt, "outcome": outcome}
+            for observed, elapsed, latest, attempt, outcome in (
+                (120, 0, "queued", "in_progress", "waiting"),
+                (124, 4000, "in_progress", "queued", "waiting"),
+                (126, 6000, "completed", "completed", "ready"))])
+
+    def test_source_readiness_rejects_invalid_or_superseded_views_without_leaking_fields(self):
+        """Pending must not mask a failed, foreign, stale, malformed or newer attempt on either route."""
         intent, responses = fixture()
         active = responses["repos/owner/repo/actions/runs/17"]
-        pending = copy.deepcopy(active); pending.update(status="queued", run_started_at=None)
-        api = source.SourceGhApi(Path("/inert"), "test-only-token")
-        with mock.patch.object(api, "json", side_effect=[pending, active]) as read, \
-             mock.patch.object(source.time, "time", return_value=120), mock.patch.object(source.time, "monotonic", return_value=0), \
-             mock.patch.object(source.time, "sleep") as sleep:
-            self.assertEqual(source.wait_for_source(api, intent), 100)
-        self.assertEqual(read.call_count, 2)
-        sleep.assert_called_once()
+        pending = dict(active, status="waiting", run_started_at=None)
+        for change in ({"id": 18}, {"actor": {"id": 99}}, {"run_attempt": 2}, {"run_attempt": True},
+                       {"status": "completed", "conclusion": "failure"}, {"conclusion": "private-value"},
+                       {"run_started_at": timestamp(121)}, {"run_started_at": "private-value"},
+                       {"run_started_at": "2026-02-31T01:00:00Z"},
+                       {"status": ["private-value"]}, {"status": "private-value"}):
+            invalid = dict(pending, **change)
+            for replies in ([invalid, pending], [pending, invalid]):
+                with self.subTest(change=change, first=replies[0] is invalid):
+                    _, sleeps, events = self._preflight(intent, replies, error=".")
+                    self.assertEqual(sleeps, [])
+                    self.assertEqual(events[-1]["outcome"], "rejected")
+        missing = dict(active)
+        del missing["conclusion"]
+        for bad, status in ((dict(active, status="private-value"), "unsupported"), (missing, "in_progress"),
+                            (Failure("private-value"), "unavailable"), (ValueError("private-value"), "unavailable")):
+            _, sleeps, events = self._preflight(intent, [active, bad], error=".")
+            self.assertEqual(sleeps, [])
+            self.assertEqual(events[-1]["latest_status"], "in_progress")
+            self.assertEqual(events[-1]["attempt_status"], status)
+            self.assertEqual(events[-1]["outcome"], "rejected")
 
-    def test_source_readiness_rejects_foreign_failed_stale_and_persistent_pending_without_observation(self):
-        """A bounded readiness stage cannot convert substitutions, failures or an expired pending run into source proof."""
-        for case in ("foreign", "actor", "failed", "stale", "expired"):
-            intent, responses = fixture()
-            pending = responses["repos/owner/repo/actions/runs/17"]
-            pending.update(status="queued", run_started_at=None)
-            if case == "foreign": pending["id"] = 18
-            if case == "actor": pending["actor"]["id"] = 99
-            if case == "failed": pending.update(status="completed", conclusion="failure")
-            if case == "stale": pending["run_started_at"] = timestamp(121)
-            api = source.SourceGhApi(Path("/inert"), "test-only-token")
-            with mock.patch.object(api, "json", return_value=pending), \
-                 mock.patch.object(source.time, "time", return_value=120), \
-                 mock.patch.object(source.time, "monotonic", side_effect=[0, 121]), \
-                 mock.patch.object(source.time, "sleep") as sleep, self.assertRaises(Failure):
-                source.wait_for_source(api, intent)
-            sleep.assert_not_called()
+    def test_source_readiness_requires_a_stable_start_fresh_at_pair_completion(self):
+        """Do not forget a pending start, combine different starts, or trust a start that aged out mid-pair."""
+        intent, responses = fixture()
+        active = responses["repos/owner/repo/actions/runs/17"]
+        changed = dict(active, run_started_at=timestamp(101))
+        pending = dict(active, status="requested")
+        for replies in ([active, changed], [pending, changed], [pending, pending, changed, changed]):
+            with self.subTest(replies=len(replies)):
+                _, _, events = self._preflight(intent, replies, error="start changed")
+                self.assertEqual(events[-1]["outcome"], "rejected")
+        _, sleeps, events = self._preflight(replace(intent, max_age_seconds=20),
+            [active, dict(pending, run_started_at=None)], delays=(0, 1), error="stale")
+        self.assertEqual(sleeps, [])
+        self.assertEqual(events[-1]["outcome"], "rejected")
+
+    def test_source_readiness_stops_at_stage_or_poll_deadline_and_records_last_view(self):
+        """No GET, sleep or acceptance after expiry, including between reads and after a clipped sleep."""
+        intent, responses = fixture()
+        active = responses["repos/owner/repo/actions/runs/17"]
+        pending = dict(active, status="pending", run_started_at=None)
+        for stage, delays, replies, sleeps, elapsed, latest, attempt in (
+                (10, (), [], [], 0, "unavailable", "unavailable"),
+                (11, (1,), [active], [], 1000, "in_progress", "unavailable"),
+                (11, (0, 1), [active, active], [], 1000, "in_progress", "in_progress"),
+                (11, (0, 1), [active, Failure("private-value")], [], 1000, "in_progress", "unavailable"),
+                (1000, (60, 60), [pending, pending], [], 120000, "pending", "pending"),
+                (10.5, (), [pending, active], [0.5], 500, "pending", "in_progress")):
+            with self.subTest(stage=stage, delays=delays):
+                reads, actual_sleeps, events = self._preflight(intent, replies, stage=stage, delays=delays,
+                                                              error="deadline expired")
+                self.assertEqual([limit for _, limit in reads], [min(130, stage)] * len(replies))
+                self.assertEqual(actual_sleeps, sleeps)
+                self.assertEqual(events[-1]["elapsed_ms"], elapsed)
+                self.assertEqual(events[-1]["outcome"], "expired")
+                self.assertEqual((events[-1]["latest_status"], events[-1]["attempt_status"]), (latest, attempt))
+
+    def test_logging_cannot_extend_preflight_or_promote_expired_agreement(self):
+        """A blocked log flush must not be followed by a sleep, a new request or a late success."""
+        intent, responses = fixture()
+        active = responses["repos/owner/repo/actions/runs/17"]
+        for latest in (active, dict(active, status="queued")):
+            with self.subTest(status=latest["status"]):
+                _, sleeps, events = self._preflight(intent, [latest, active], stage=11, log_delay=1,
+                                                    error="deadline expired")
+                self.assertEqual(sleeps, [])
+                self.assertEqual(events[-1]["outcome"], "expired")
+        _, sleeps, events = self._preflight(replace(intent, max_age_seconds=20), [active, active],
+                                            log_delay=1, error="stale")
+        self.assertEqual(sleeps, [])
+        self.assertEqual(events[-1]["outcome"], "rejected")
+
+    def test_native_source_get_does_not_launch_when_pin_check_consumes_budget(self):
+        """Hashing native bytes can exhaust the last fraction of the readiness budget."""
+        api = source.SourceGhApi(Path("/inert"), "test-only-token")
+        api._deadline = 1
+        with mock.patch.object(source.time, "monotonic", return_value=0) as clock, \
+             mock.patch.object(api, "_check_native", side_effect=lambda: setattr(clock, "return_value", 1)), \
+             mock.patch.object(source.subprocess, "Popen", side_effect=AssertionError("late launch")), \
+             self.assertRaisesRegex(Failure, "expired"):
+            api.json("repos/owner/repo/actions/runs/17")
 
     def test_pr_and_default_dispatch_observe_inert_bytes_without_credential_authority(self):
         """Both supported observation paths bind caller bytes and exact distinct original/rerun actors."""
