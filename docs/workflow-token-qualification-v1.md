@@ -89,11 +89,20 @@ are uploaded by these jobs: otherwise one qualification job could change the
 complete artifact set while another is rereading it. Operator-mode local archive
 or API checks remain distinct from these actual workflow-token jobs. Fork PRs do
 not qualify this same-repository token contract; the qualification jobs are
-explicitly skipped for them. For this development archive check only, a partial
-rerun can retain the newest complete three-runner set from an earlier attempt.
-Verify that set against its own producing attempt and upload window; never mix
-attempts or substitute that attempt for the current source preflight. This does
-not change the [provider transport contract](provider-transport-v1.md).
+explicitly skipped for them.
+
+For this development archive check only, a partial rerun can reuse the newest
+complete three-runner set from an earlier attempt of the same run. Its producing
+attempt must be `in_progress` with no conclusion or `completed` with `success`,
+and must have started no more than 3,600 seconds ago. These checks apply before
+and after download. The upload window starts at the producing attempt, not the
+rerun. A failed, cancelled or stale producer disqualifies the set even if the
+archives have not expired. The check never mixes attempts or falls back to an
+older complete set. A fresh current attempt cannot make an earlier set eligible.
+
+Run the full workflow to produce new evidence after a failed attempt. Reuse
+here does not replace the current source preflight, qualify current-attempt
+uploader mappings or change the [provider transport contract](provider-transport-v1.md).
 
 This checkpoint qualifies native delivery and token-mode GET transport only.
 `producer_job_authenticated`, `policy_snapshot_authenticated`,

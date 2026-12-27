@@ -248,17 +248,39 @@ class NativeTransportToolTests(unittest.TestCase):
         self.assertFalse(receipt["signing_authorized"])
 
     def test_partial_rerun_qualifies_the_producing_attempt_set(self):
-        """A partial rerun keeps attempt 1's artifacts; they must still qualify against attempt 1's window."""
+        """An active or successful producer remains eligible through the one-hour boundary."""
         current, run, listing, data, first = rerun_provider()
+        for row in listing["artifacts"]:
+            row["expires_at"] = timestamp(5000)
         api = transport_v1.QualifiedGhApi(Path("/test-owned-gh"), "test-only-token")
-        with mock.patch.object(api, "json", side_effect=routed(current, run, listing, producer_run=first)), \
-             mock.patch.object(api, "archive", side_effect=lambda repo, ident, path: path.write_bytes(data)) as download, \
-             mock.patch("transport_cases_v1.time.time", return_value=220), mock.patch("transport_cases_v1.time.sleep"):
-            receipt = qualify(api, current, {})
-        self.assertEqual(download.call_count, 3)
-        self.assertEqual(receipt["run_attempt"], 2)
-        self.assertEqual(receipt["artifact_run_attempt"], 1)
-        self.assertTrue(all(name.endswith("-17-1") for name in receipt["artifacts"]))
+        for status, conclusion in (("in_progress", None), ("completed", "success")):
+            producer = dict(first, status=status, conclusion=conclusion)
+            with self.subTest(status=status), \
+                 mock.patch.object(api, "json", side_effect=routed(current, run, listing, producer_run=producer)), \
+                 mock.patch.object(api, "archive", side_effect=lambda repo, ident, path: path.write_bytes(data)) as download, \
+                 mock.patch("transport_cases_v1.time.time", return_value=3700):
+                receipt = qualify(api, current, {})
+                self.assertEqual(download.call_count, 3)
+                self.assertEqual(receipt["run_attempt"], 2)
+                self.assertEqual(receipt["artifact_run_attempt"], 1)
+                self.assertTrue(all(name.endswith("-17-1") for name in receipt["artifacts"]))
+
+    def test_partial_rerun_rejects_ineligible_producer_before_download(self):
+        """A fresh current attempt and three unexpired archives cannot rescue the producer."""
+        current, run, listing, _, first = rerun_provider()
+        for row in listing["artifacts"]:
+            row["expires_at"] = timestamp(5000)
+        api = transport_v1.QualifiedGhApi(Path("/test-owned-gh"), "test-only-token")
+        for conclusion, now, reason in (("failure", 220, "completed/failure"),
+                                        ("cancelled", 220, "completed/cancelled"),
+                                        ("success", 3701, "attempt stale or future")):
+            producer = dict(first, status="completed", conclusion=conclusion)
+            with self.subTest(conclusion=conclusion, now=now), \
+                 mock.patch.object(api, "json", side_effect=routed(current, run, listing, producer_run=producer)), \
+                 mock.patch.object(api, "archive") as download:
+                with mock.patch("transport_cases_v1.time.time", return_value=now), self.assertRaisesRegex(Failure, reason):
+                    qualify(api, current, {})
+                download.assert_not_called()
 
     def test_full_rerun_selects_the_newest_complete_attempt_set(self):
         """Two complete sets are retained after a full rerun; only the newest attempt is qualified."""
