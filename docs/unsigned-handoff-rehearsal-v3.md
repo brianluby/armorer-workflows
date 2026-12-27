@@ -3,17 +3,15 @@
 The repository's synthetic fixture covers library, CLI and service outputs on
 native Linux x86, Linux ARM and macOS ARM. `rehearsal-v3.yml` invokes the no-input
 `rust-build-v3.yml` at the caller-pinned workflow commit
-`59a2e782150abff3f995682013d514e6865d8dfb`. Its uploaded result for each of the
+`70487e32d0fd46c48c6ca2a85a755b1c4b1d3cfb`. Its uploaded result for each of the
 nine independently derived selections contains the exact five regular leaves
 described in [unsigned handoff v3](unsigned-handoff-v3.md).
 
-This is a second caller/configuration commit after the reusable code commit. The
-shared fixture `armorer.lock` and all three v1/v2/v3 callers pin that same
-caller/configuration commit. Updating only the v3 caller or only the shared lock would break the
-builder's mandatory executing-workflow identity check. The older entry-point
-and runtime/schema/tool-catalog bytes are unchanged; earlier immutable caller
-commits and validation receipts remain available. No moving pin or self-pinning
-commit is used.
+The shared fixture `armorer.lock` and all three builder callers pin the reusable
+runtime commit, not the caller commit. Update them together with the policy and
+combined rehearsals or the executing-workflow identity check fails. The v3
+builder retains its existing nested CI pin; this rehearsal does not qualify the
+bootstrap builder's C1 path.
 
 All three callers grant only contents read, allow the existing pull request,
 main push and explicit workflow-dispatch triggers, and inherit no secrets or

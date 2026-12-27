@@ -211,11 +211,11 @@ scanner failures, including real Gitleaks classification and trust-boundary
 regressions; `ARMORER_TEST_NETWORK=1` additionally runs live RustSec freshness,
 registry license checks, denied-license and stale-feed failures, and locked native
 tests/lints for all three profiles. Hosted development CI runs these on all three
-runner platforms. The separate `rehearsal.yml` calls the actual no-input reusable
-workflow against the repository's explicitly labeled synthetic root workspace:
-three profiles on three native runners, with service JSON and minimal feature
-cases. Its project-owned fixture allowlist is not an adopter default, and no
-`armorer.lock` or release readiness is invented for this CI-only rehearsal.
+runner platforms. The separate `rehearsal.yml` calls the no-input [unsigned
+builder](build.md), which invokes this CI at its own immutable pin. The synthetic
+root workspace covers three profiles on three native runners, with service JSON
+and minimal feature cases. Its `armorer.lock` pins the builder, not nested CI.
+The fixture allowlist is not an adopter default or evidence of release readiness.
 Skip messages mean that evidence was not collected locally.
 
 Fix the reported gate, review policy changes, and rerun. Advisory outages remain

@@ -152,11 +152,14 @@ output for the Rust reader's explicit interoperability test. Those receipts
 record unsigned output and synthetic fixture run 17/attempt 2. They do not
 establish platform attestation or release acceptance.
 
-The v1 and v2 synthetic rehearsal callers pin the same runtime commit as the
-fixture lock. They test that revision, not the current PR head. To exercise a
-new nested CI pin, move the rehearsal callers and fixture lock together to the
-reviewed builder commit in a separate change. This does not migrate adopter
-catalogs. The rehearsals exercise all nine profile/target selections with
+The [shared fixture lock](../armorer.lock) selects the same builder revision
+as the unsigned build, graph, handoff, policy and combined rehearsals. Only
+`rehearsal.yml` exercises the bootstrap builder's nested C1 pin. Confirm both
+`rust-build.yml` and `rust-ci.yml` revisions in the hosted run's referenced
+workflows; a local run or a green job on another caller is not that proof.
+Move the [combined reader](combined-handoff-v1.md#native-integration-rehearsal)
+with the fixture. This does not migrate adopter catalogs. The rehearsals
+exercise all nine profile/target selections with
 separate artifact namespaces, read-only repository permission and unsigned
 evidence only.
 

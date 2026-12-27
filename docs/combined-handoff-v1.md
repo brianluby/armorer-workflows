@@ -36,7 +36,15 @@ and writer observations; their audit JSON cannot reconstruct those proofs.
 
 ## Native integration rehearsal
 
-The separate workflow invokes the unchanged pinned build and policy workflows
+Advance the reader before switching producers. First commit the independent
+producer SHA in `tests/combined_handoff_cases_v1.py`. Pin the composite's
+`native-combined-reader-v1` step to that commit: the bridge loads its own
+checkout's worker, not the caller's. Then pin the combined caller to that
+composite commit and change both producers, their runtime checkout and all
+shared-lock callers together. Preserve the referenced commits during review
+and merge. For rollback restore the prior caller and lock set as a unit.
+
+The separate workflow invokes the pinned build and policy workflows
 for library, CLI and service profiles on Linux x64, Linux ARM64 and macOS ARM64.
 Three native readers download all eighteen real archives using the qualified
 native `gh` and an isolated ephemeral read token. Their Python process receives
