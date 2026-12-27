@@ -46,6 +46,11 @@ and merge. For rollback restore `armorer.lock`, **all** v1/v2/v3 and policy
 callers, and the entire combined caller (both producers, runtime checkout and
 pinned reader composite) to their previous revisions as one change.
 
+Verify the outer composite from the exact caller commit, then follow its
+immutable bridge pin to the worker's expected producer revision. The reader's
+`qualification_sources` measure files in the **bridge** checkout. Its copy of
+`action.yml` does not attest to the outer composite that the workflow invoked.
+
 The separate workflow invokes the pinned build and policy workflows
 for library, CLI and service profiles on Linux x64, Linux ARM64 and macOS ARM64.
 Three native readers download all eighteen real archives using the qualified
