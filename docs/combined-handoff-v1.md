@@ -42,7 +42,9 @@ producer SHA in `tests/combined_handoff_cases_v1.py`. Pin the composite's
 checkout's worker, not the caller's. Then pin the combined caller to that
 composite commit and change both producers, their runtime checkout and all
 shared-lock callers together. Preserve the referenced commits during review
-and merge. For rollback restore the prior caller and lock set as a unit.
+and merge. For rollback restore `armorer.lock`, **all** v1/v2/v3 and policy
+callers, and the entire combined caller (both producers, runtime checkout and
+pinned reader composite) to their previous revisions as one change.
 
 The separate workflow invokes the pinned build and policy workflows
 for library, CLI and service profiles on Linux x64, Linux ARM64 and macOS ARM64.
