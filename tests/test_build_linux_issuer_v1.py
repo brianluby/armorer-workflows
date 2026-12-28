@@ -181,6 +181,7 @@ class IssuerTests(unittest.TestCase):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
             try:
                 self.assertFalse(issuer._ready(worker, [True]))
+                self.assertIsNone(worker.poll(), 'worker exited before cancellation was handled')
             finally:
                 worker.kill()
 

@@ -41,6 +41,12 @@ The required fields are:
   native 2.102.0 x64 executable pin in `transport_v1`; delivery pins do not
   replace approval of the release catalog and upstream authentication.
 
+This controller is not a producer. The only Linux issuer in this revision
+accepts main dispatches, never production tag pushes. A separate qualified
+tag producer and staging-package authority must exist in that same push run
+before the controller is usable; do not reuse rehearsal artifacts or enable a
+production caller to work around that restriction.
+
 Two same-run artifacts are fetched by fixed names into separate runner-temp
 directories. Downloads are untrusted transport, never authority:
 
@@ -99,6 +105,11 @@ combined-environment reviews and self-review block publication.
 Native `publication inspect` uses only the fixed observer home. A zero exit
 status alone does not qualify. Before deployment the nine independent gates
 must be `enforced`; only the two deployment-dependent gates must be `unknown`.
+The controller deliberately blocks creation with 99 retained deployment rows:
+it must prove complete history including its own new row within the native
+reader's current single-page bound. Do not delete evidence to regain capacity.
+Require a separately qualified pagination and provider quota plan before that
+limit, and stop earlier if freshness or observation budgets are exhausted.
 A bounded complete listing must show no active or unobservable deployment
 and no previous binding for this run. The controller posts the exact commit,
 `auto_merge: false`, reviewed nonempty `required_contexts` and payload

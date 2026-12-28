@@ -45,8 +45,15 @@ export function checkJoin(producer, snapshot, writers) {
   }
 }
 
+// Do not start an irreversible operation that could outlive this approval.
+const SIGNING_TIMEOUT = 120000;
+export function requireSigningWindow(expiresAt, now) {
+  requireCondition(Number.isSafeInteger(expiresAt) && Number.isSafeInteger(expiresAt * 1000) &&
+    expiresAt * 1000 > now + SIGNING_TIMEOUT);
+}
+
 async function issue() {
-  const { producer, writers, slots, subjects } = JSON.parse(readFileSync('round.json', 'utf8'));
+  const { producer, writers, slots, subjects, expires_at } = JSON.parse(readFileSync('round.json', 'utf8'));
   const { mapping, oidc } = producer;
   const reader = { repository: oidc.repository, repository_id: oidc.repository_id, run_id: oidc.run_id,
     run_attempt: oidc.run_attempt, head_sha: oidc.source_sha, head_branch: 'main', event: oidc.event,
@@ -75,7 +82,8 @@ async function issue() {
     writeSync(1, '?');
     requireCondition(readSync(0, reply, 0, 1, null) === 1 && reply[0] === 33);
     checkJoin(mappedProducerContextRecord(mapped), artifactWriterRecord(writerProof).snapshot, writers);
-    const result = spawnSync(process.execPath, ['../dist/index.js'], { timeout: 120000, killSignal: 'SIGKILL',
+    requireSigningWindow(expires_at, Date.now());
+    const result = spawnSync(process.execPath, ['../dist/index.js'], { timeout: SIGNING_TIMEOUT, killSignal: 'SIGKILL',
       stdio: 'ignore', env: { ...inputs[index], 'INPUT_GITHUB-TOKEN': token,
         ACTIONS_ID_TOKEN_REQUEST_TOKEN: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
         ACTIONS_ID_TOKEN_REQUEST_URL: env.ACTIONS_ID_TOKEN_REQUEST_URL, GITHUB_SERVER_URL: 'https://github.com',

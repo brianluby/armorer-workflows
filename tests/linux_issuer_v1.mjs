@@ -1,7 +1,14 @@
 /** Exercise the request actually supplied to the pinned action, without a token or a signing invocation. */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { actionInputs, checkJoin } from '../armorer_runtime/linux_issuer_v1.mjs';
+import { actionInputs, checkJoin, requireSigningWindow } from '../armorer_runtime/linux_issuer_v1.mjs';
+
+test('approval must still cover the complete signing request after provider rechecks', () => {
+  requireSigningWindow(1000, 879999);
+  for (const expiry of [1000, 999, 877, undefined, '1500', Infinity]) {
+    assert.throws(() => requireSigningWindow(expiry, 880000));
+  }
+});
 
 const key = 'armorer-cli--x86_64-unknown-linux-gnu--baseline';
 const slot = { subject: key + '.tar.gz', bundle: key + '.tar.gz.sbom.sigstore.json', bytes: { sha256: 'a'.repeat(64) },

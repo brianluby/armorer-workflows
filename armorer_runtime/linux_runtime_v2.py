@@ -152,6 +152,7 @@ class _Runtime:
     def __init__(self, root, scratch, approval, spec, host):
         self._root, self._work = root, scratch
         self._approval = approval
+        self.expires_at = approval['expires_at']
         self._member = spec['members'][host]['bytes']
         self.distribution = spec['distribution']
         self.context_sha256 = approval['files'][CONTEXT]['sha256']

@@ -204,7 +204,8 @@ def _ready(worker, cancelled):
 def _issue(runtime, candidate, slots, guard, approval, node, scratch):
     with tempfile.TemporaryDirectory(dir=scratch) as work:
         directory = Path(work)
-        payload = {**guard, 'slots': slots, 'subjects': str(candidate.subject_path(slots[0]['subject']).parent)}
+        payload = {**guard, 'slots': slots, 'expires_at': runtime.expires_at,
+                   'subjects': str(candidate.subject_path(slots[0]['subject']).parent)}
         (directory/'round.json').write_bytes(final._json(payload))
         env = {**launcher._credentials('mapped', directory), **launcher._credentials('writer', directory)}
         for name in ('ACTIONS_RESULTS_URL', 'GITHUB_ACTIONS', 'GITHUB_SERVER_URL', 'GITHUB_EVENT_PATH',
@@ -221,6 +222,7 @@ def _issue(runtime, candidate, slots, guard, approval, node, scratch):
                     require(_approved(runtime, guard['producer']['mapping'], approval, directory) == guard['reviewer'],
                             'Linux approval changed')
                     candidate.subject_path(slot['subject'])
+                    runtime.revalidate()
                     require(not cancelled[0], 'Linux issuance cancelled')
                     worker.stdin.write(b'!')
                     worker.stdin.flush()
