@@ -20,6 +20,8 @@ from .common import Failure, require
 from .transport_v1 import API_VERSION, QualifiedGhApi, _timestamp
 
 MAX_CALLER = 128 * 1024
+_PENDING = ("queued", "pending", "requested", "waiting")
+_RUN_STATUSES = (*_PENDING, "in_progress", "completed")
 
 
 def _route(endpoint):
@@ -49,6 +51,7 @@ class SourceGhApi(QualifiedGhApi):
             argv = [str(self.executable), "api", "--hostname", "github.com", "--method", "GET",
                     "--header", "Accept: application/vnd.github+json", "--header",
                     "X-GitHub-Api-Version: " + API_VERSION, endpoint]
+            require(time.monotonic() < self._deadline, "transport stage expired")
             process = subprocess.Popen(argv, cwd=scratch, env=env, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             deadline = min(self._deadline, time.monotonic() + 60)
@@ -210,13 +213,11 @@ def _run(value, expected, now, allow_pending=False):
             len(set(actual)) == len(actual) and set(actual) == set(expected.referenced_workflows),
             "source-control reusable identity mismatch")
     state = (value.get("status"), value.get("conclusion"))
-    if allow_pending and state in (("queued", None), ("pending", None), ("requested", None), ("waiting", None)):
-        if value.get("run_started_at") is not None:
-            start = _timestamp(value["run_started_at"])
-            require(0 < start <= now and now - start <= expected.max_age_seconds, "source-control pending attempt stale or future")
-        return None
-    require(state in (("in_progress", None), ("completed", "success")),
+    pending = allow_pending and state[0] in _PENDING and state[1] is None
+    require(pending or state in (("in_progress", None), ("completed", "success")),
             "source-control attempt not active or successful")
+    if pending and value.get("run_started_at") is None:
+        return None
     start = _timestamp(value.get("run_started_at"))
     require(0 < start <= now and now - start <= expected.max_age_seconds, "source-control attempt stale or future")
     return start
@@ -226,17 +227,64 @@ def wait_for_source(api: SourceGhApi, expected: SourceIntent):
     """Wait at most two minutes for an exact known pending context; never accept it as a source observation."""
     require(type(api) is SourceGhApi and type(expected) is SourceIntent, "source-control adapter or intent invalid")
     expected.validate()
-    deadline = min(api._deadline, time.monotonic() + 120)
+    began = time.monotonic()
+    stage_deadline = api._deadline
+    deadline = min(stage_deadline, began + 120)
     route = "repos/" + expected.repository + f"/actions/runs/{expected.run_id}"
-    while True:
-        value = api.json(route)
-        start = _run(value, expected, int(time.time()), allow_pending=True)
-        require(time.monotonic() < deadline, "source-control readiness deadline expired")
+    routes = (route, route + f"/attempts/{expected.run_attempt}")
+    statuses = ["unavailable", "unavailable"]
+    start = None
+
+    def report(outcome):
         print(json.dumps({"state": "source-provider-preflight", "run_id": expected.run_id,
-                          "provider_status": value["status"]}), flush=True)
-        if start is not None:
-            return start
-        time.sleep(min(2, max(0, deadline - time.monotonic())))
+                          "run_attempt": expected.run_attempt, "observed_at": int(time.time()),
+                          "elapsed_ms": int((time.monotonic() - began) * 1000),
+                          "latest_status": statuses[0], "attempt_status": statuses[1],
+                          "outcome": outcome}), flush=True)
+
+    def remaining():
+        require(start is None or 0 <= int(time.time()) - start <= expected.max_age_seconds,
+                "source-control attempt stale or future")
+        seconds = deadline - time.monotonic()
+        require(seconds > 0, "source-control readiness deadline expired")
+        return seconds
+
+    # The same adapter must retain its original stage budget for strict rereads.
+    api._deadline = deadline
+    try:
+        while True:
+            previous = statuses
+            for index, path in enumerate(routes):
+                remaining()
+                if index == 0:
+                    statuses = ["unavailable", "unavailable"]
+                try:
+                    value = api.json(path)
+                except (Failure, OSError, subprocess.SubprocessError, ValueError, RecursionError):
+                    raise Failure("source-control readiness read failed") from None
+                status = value.get("status") if isinstance(value, dict) else None
+                statuses[index] = status if status in _RUN_STATUSES else "unsupported"
+                require(isinstance(value, dict) and "conclusion" in value, "invalid source-control run state")
+                observed = _run(value, expected, int(time.time()), allow_pending=True)
+                if observed is not None:
+                    require(start is None or start == observed, "source-control attempt start changed")
+                    start = observed
+            remaining()
+            if not any(status in _PENDING for status in statuses):
+                report("ready")
+                remaining()
+                return start
+            if statuses != previous:
+                report("waiting")
+            time.sleep(min(2, remaining()))
+    except Failure as error:
+        if time.monotonic() >= deadline:
+            report("expired")
+            raise Failure("source-control readiness deadline expired") from None
+        report("rejected")
+        raise error from None
+    finally:
+        api._deadline = stage_deadline
 
 
 def _commit(api, root, sha):

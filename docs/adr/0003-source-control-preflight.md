@@ -79,16 +79,23 @@ provider transaction; a later job must reauthenticate its own prerequisites.
 Default-branch changes, actor renames/revocation and PR updates require a new
 matching reviewed intent. No administrator setting changes are implemented.
 
-Hosted Linux qualification observed the provider reporting the exact matching
-run as queued beyond the preserved legacy qualification's thirty-second bound.
-The new source qualification runs first and may wait at most two minutes for a
-matching known pending run. All repository, caller, source, actor, workflow and
-attempt identity checks precede waiting; a supplied start time must also remain
-fresh. Unknown/failed/foreign/stale states reject immediately. Persistent pending
-expires. Readiness returns only active/successful metadata, and the complete
-source observer still requires strict active/successful latest/attempt snapshots.
-No receipt or archive read is accepted while pending. The legacy adapter,
-readiness timeout and qualification helper remain byte-identical.
+Hosted Linux qualification observed a matching run still reported as queued
+while its reader was running. Source preflight polls **both** the latest run and
+its explicit attempt. Neither endpoint substitutes for the other. Both must
+match the reviewed repository, caller, source, actor, workflow, run and attempt.
+Only `queued`, `pending`, `requested` or `waiting` with a null conclusion may
+wait. A supplied start must be fresh, and cannot change between endpoints or
+polls. Unknown, failed, foreign, superseded, stale or conflicting observations
+reject without retry. Both reads in the same poll must be active or completed
+successfully with the same fresh start before preflight can return that start.
+
+The source wait is still at most 120 seconds, capped by the original stage
+deadline. Native GETs and sleeps share that budget. A slow first read cannot
+start another after expiry, and late agreement cannot qualify. The stage does
+not restart after preflight. The [paired status diagnostics](../workflow-token-qualification-v1.md#source-readiness-diagnostics)
+are not an observation or credential. The full source snapshots and final
+latest/attempt rereads stay strict; no receipt or archive qualifies while pending.
+The downstream artifact preflight has its own unchanged 180-second limit.
 
 The hosted helper qualifies this candidate's PR source/caller on all three native
 runners with actual read tokens. Its caller digest comes from the development

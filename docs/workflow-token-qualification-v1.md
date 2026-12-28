@@ -8,22 +8,62 @@ publication, repository administration or other write permission.
 The new `transport-evidence` jobs wait for all three native policy qualification
 jobs to finish. They independently obtain this repository, head, branch, event,
 run and attempt from their GitHub job context. The independently read development
-workflow ID is fixed in the reviewed helper. They require the exact latest and
-explicit attempt and the complete three-artifact qualification set, then read
-individual artifact records and compare downloaded whole archive sizes/hashes.
-Latest/attempt/listing state and freshness are rechecked after every download has
-finished. Archives remain private and inert and disappear when the check exits.
+workflow ID is fixed in the reviewed helper. PR source qualification requires
+both latest and explicit attempt views. The downstream archive check selects a
+complete three-artifact set, reads individual records and compares downloaded
+whole archive sizes/hashes. It rechecks current and producing attempts, listing
+and freshness after downloading. Archives remain private and inert and disappear
+when the check exits.
 They are not decoded or executed here, and their metadata cannot authenticate the
 job that wrote them.
 
-Hosted qualification observed the provider returning `queued` to fast Linux
-readers while their jobs were already running. Preflight may wait for matching
-pending metadata for at most thirty seconds. Repository, source, caller, run and
-attempt checks apply before waiting; unknown or failed states reject immediately.
-No archive download occurs until the provider reports an active run or completed
-success. A persistent pending state expires rather than earning qualification.
-All later attempt/state/freshness checks remain strict. State diagnostics contain
-only recognized status/conclusion enums, never arbitrary provider values or bodies.
+## Source readiness diagnostics
+
+Hosted qualification observed `queued` while fast Linux readers were already
+running. Source and controller qualification each start their own source
+preflight. Every poll checks the latest run and the explicit attempt against
+independent job context. A matching pending view on either side can delay
+qualification, never authorize it. Both views must be active or successful with
+the same fresh start. Source preflight expires after 120 seconds or at the
+native stage deadline, whichever comes first. The separate downstream artifact
+preflight waits up to 180 seconds for the explicit attempt. No archive download
+occurs while pending. Subsequent strict rereads still apply.
+
+Read `source-provider-preflight` JSON lines in the relevant job **and step**.
+The first pair, status changes and final outcome are logged, not a heartbeat.
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `source-provider-preflight` |
+| `run_id`, `run_attempt` | Expected numeric identities, not values copied from a reply |
+| `observed_at` | Reader's UTC Unix time in whole seconds at logging |
+| `elapsed_ms` | Monotonic milliseconds since this preflight began |
+| `latest_status`, `attempt_status` | `queued`, `pending`, `requested`, `waiting`, `in_progress`, `completed`, `unsupported` for an unknown status, or `unavailable` for a missing read |
+| `outcome` | `waiting`, `ready`, `rejected` or `expired` |
+
+A rejection or expiry mid-poll can have only one side. Expiry between polls
+retains the last pair; the expiry timestamp is not a new provider read. A
+`completed` status alone says nothing about success. Use the last outcome: an
+expiry or rejection during log delivery overrides a ready pair. Diagnostics
+never include provider bodies, arbitrary strings or credentials.
+
+For post-run comparison, select the same repository, `run_id` and `run_attempt`
+in the existing Actions job records. Match the emitting `transport-evidence`
+job and its matrix platform (`ubuntu-24.04`, `ubuntu-24.04-arm` or `macos-15`)
+to its step log. Compare `observed_at` in UTC with each sibling's `started_at`
+and `completed_at`, keeping job ID and platform separate. Use `elapsed_ms` only
+within that preflight. Count actual assignments only where the job record shows
+a runner ID, runner name and start; a requested label, queue time or cancellation
+is not proof of assignment. Mark missing evidence unknown, not a zero wait.
+Use the [attempt-specific jobs list](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt),
+not the latest attempt's jobs. Compare the first ready pair with the last
+sibling start. The last logged waiting transition can precede many identical
+polls; it is not necessarily the last pending read. A late or absent assignment
+can explain timing correlations but does not establish provider semantics. The two
+GETs are sequential, not atomic. This diagnostic needs no additional source
+routes, permissions or credentials.
+
+## Native transport isolation
 
 The installer selects only the existing independently qualified GitHub CLI
 2.102.0 native distributions. Archive sizes/hashes are checked before bounded
@@ -49,9 +89,20 @@ are uploaded by these jobs: otherwise one qualification job could change the
 complete artifact set while another is rereading it. Operator-mode local archive
 or API checks remain distinct from these actual workflow-token jobs. Fork PRs do
 not qualify this same-repository token contract; the qualification jobs are
-explicitly skipped for them. A run with retained artifacts from an earlier attempt
-fails the exact-set check; start a fresh workflow run rather than replacing or
-ignoring those artifacts. Retry qualification remains a separate gate.
+explicitly skipped for them.
+
+For this development archive check only, a partial rerun can reuse the newest
+complete three-runner set from an earlier attempt of the same run. Its producing
+attempt must be `in_progress` with no conclusion or `completed` with `success`,
+and must have started no more than 3,600 seconds ago. These checks apply before
+and after download. The upload window starts at the producing attempt, not the
+rerun. A failed, cancelled or stale producer disqualifies the set even if the
+archives have not expired. The check never mixes attempts or falls back to an
+older complete set. A fresh current attempt cannot make an earlier set eligible.
+
+Run the full workflow to produce new evidence after a failed attempt. Reuse
+here does not replace the current source preflight, qualify current-attempt
+uploader mappings or change the [provider transport contract](provider-transport-v1.md).
 
 This checkpoint qualifies native delivery and token-mode GET transport only.
 `producer_job_authenticated`, `policy_snapshot_authenticated`,

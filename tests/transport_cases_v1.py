@@ -135,10 +135,9 @@ def _attempt_sets(api, route, expected):
 def _producing_attempt(api, route, expected, now):
     """Select the newest complete set and bind it to its own independently read attempt record.
 
-    The byte window must start at the PRODUCING attempt: on a partial rerun the retained
-    artifacts predate the current attempt, so binding them to the current start would reject
-    genuine bytes. The producer attempt may itself have failed elsewhere in the run; only its
-    identity, source and freshness are required here, never a success claim.
+    The upload window starts at the producing attempt, not the rerun. That attempt must
+    be in progress or completed successfully and no more than one hour old. Reject an
+    ineligible producer rather than falling back to an older complete set.
     """
     complete = _attempt_sets(api, route, expected)
     attempt = max(complete)
