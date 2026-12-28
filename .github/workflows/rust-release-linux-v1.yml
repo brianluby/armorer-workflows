@@ -1,0 +1,118 @@
+name: Armorer protected Linux candidate v1
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  attest:
+    if: >-
+      github.repository == 'brianluby/armorer' && github.repository_id == '1398918200' &&
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && github.run_attempt == '1' && github.workflow_sha == github.sha &&
+      github.workflow_ref == 'brianluby/armorer/.github/workflows/armorer-linux-rehearsal.yml@refs/heads/main'
+    environment: release-signing
+    concurrency:
+      group: armorer-linux-issuer-v1
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      attestations: write
+      id-token: write
+    env:
+      NODE_OPTIONS: ''
+      NODE_EXTRA_CA_CERTS: ''
+      NODE_TLS_REJECT_UNAUTHORIZED: '1'
+      NODE_USE_ENV_PROXY: '0'
+      PYTHONPATH: ''
+      PYTHONHOME: ''
+      LD_PRELOAD: ''
+      LD_LIBRARY_PATH: ''
+      LD_AUDIT: ''
+      GCONV_PATH: ''
+      LOCPATH: ''
+      GLIBC_TUNABLES: ''
+      LD_PROFILE: ''
+      LD_PROFILE_OUTPUT: ''
+      LD_DEBUG: ''
+      LD_DEBUG_OUTPUT: ''
+      OPENSSL_CONF: /dev/null
+      OPENSSL_MODULES: ''
+      OPENSSL_ENGINES: ''
+      BASH_ENV: ''
+      ENV: ''
+      HTTP_PROXY: ''
+      HTTPS_PROXY: ''
+      ALL_PROXY: ''
+      NO_PROXY: ''
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+    steps:
+      - name: Require immutable reusable source and protected approval
+        id: trusted
+        shell: /usr/bin/python3 -I {0}
+        env:
+          JOB_CONTEXT: ${{ toJSON(job) }}
+          APPROVAL: ${{ vars.ARMORER_LINUX_APPROVAL_SHA256 }}
+          ARTIFACT: ${{ vars.ARMORER_TRUST_ARTIFACT_ID }}
+        run: |
+          import json, os, re
+          job = json.loads(os.environ['JOB_CONTEXT'])
+          sha = job.get('workflow_sha', '')
+          if not (job.get('workflow_repository') == 'brianluby/armorer-workflows' and
+                  re.fullmatch('[0-9a-f]{40}', sha) and
+                  re.fullmatch('[0-9a-f]{64}', os.environ['APPROVAL']) and
+                  re.fullmatch('[1-9][0-9]{0,18}', os.environ['ARTIFACT'])):
+              raise SystemExit('Protected Linux source or approval unavailable')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('sha=' + sha, file=output)
+      - name: Checkout only the executing reusable workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: brianluby/armorer-workflows
+          ref: ${{ steps.trusted.outputs.sha }}
+          path: runtime-source
+          persist-credentials: false
+      # The isolated worker invokes the pinned action's dist/index.js in the live private proof scope.
+      - name: Checkout actions/attest at the fixed issuer commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: actions/attest
+          ref: f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6
+          path: issuer-source
+          persist-credentials: false
+      - name: Prepare only the pinned public reader without request credentials
+        working-directory: runtime-source
+        shell: /usr/bin/python3 -IB {0}
+        env:
+          ACTIONS_RUNTIME_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ARMORER_WORKFLOW_READ_TOKEN: ''
+        run: |
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path.cwd()))
+          from armorer_runtime.transport_tools_v1 import install_gh
+          root = Path(os.environ['RUNNER_TEMP']) / 'armorer-linux'
+          root.mkdir(mode=0o700)
+          install_gh(root / 'native')
+      - name: Authenticate both writers per target, attest 8 + 6 + inventory and verify native-v4
+        uses: brianluby/armorer-workflows/armorer_runtime/linux_issuer@4af02d584fae80fea5a15a5d5df36ed8321083da
+        env:
+          ARMORER_WORKFLOW_SHA: ${{ steps.trusted.outputs.sha }}
+          ARMORER_WORKFLOW_READ_TOKEN: ${{ github.token }}
+          ARMORER_LINUX_APPROVAL_SHA256: ${{ vars.ARMORER_LINUX_APPROVAL_SHA256 }}
+          ARMORER_TRUST_ARTIFACT_ID: ${{ vars.ARMORER_TRUST_ARTIFACT_ID }}
+      - name: Retain only the complete independently verified candidate
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: linux-release-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/armorer-linux/release/*
+          if-no-files-found: error
+          retention-days: 7

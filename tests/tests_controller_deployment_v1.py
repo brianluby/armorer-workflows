@@ -60,24 +60,94 @@ class PayloadContractTests(unittest.TestCase):
 
 
 class BodyContractTests(unittest.TestCase):
-    """The create-deployment body must not merge the frozen commit or gate on commit statuses."""
+    """The create-deployment body must neither merge the commit nor disable status checks."""
 
     def test_create_body_is_attempt_bound_and_non_mutating_to_the_sha(self):
-        body = deployment.create_deployment_body(RUN_ID, RUN_ATTEMPT, COMMIT)
+        body = deployment.create_deployment_body(RUN_ID, RUN_ATTEMPT, COMMIT, ["trusted CI"])
         self.assertEqual(body["ref"], COMMIT)
         self.assertEqual(body["environment"], deployment.ENVIRONMENT)
         self.assertIs(body["auto_merge"], False)
-        self.assertEqual(body["required_contexts"], [])
+        self.assertEqual(body["required_contexts"], ["trusted CI"])
         self.assertIs(body["transient_environment"], False)
         self.assertIs(body["production_environment"], False)
         self.assertTrue(deployment.binds_attempt(body["payload"], RUN_ID, RUN_ATTEMPT, COMMIT))
 
     def test_only_the_release_publish_environment_is_admitted(self):
         with self.assertRaises(Failure):
-            deployment.create_deployment_body(RUN_ID, RUN_ATTEMPT, COMMIT, environment="release-signing")
+            deployment.create_deployment_body(RUN_ID, RUN_ATTEMPT, COMMIT, ["CI"], environment="release-signing")
+
+    def test_missing_or_ambiguous_checks_rejected(self):
+        for checks in ([], [""], [" "], ["CI", "CI"], [True], "CI", ["a\nb"]):
+            with self.subTest(checks=checks), self.assertRaises(Failure):
+                deployment.create_deployment_body(RUN_ID, RUN_ATTEMPT, COMMIT, checks)
 
     def test_active_status_is_non_terminal(self):
         self.assertEqual(deployment.active_status_body()["state"], "in_progress")
+
+
+class DeploymentLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.own = {"id": 90, "environment": "release-publish", "sha": COMMIT,
+                    "creator": {"login": "github-actions[bot]", "type": "Bot"},
+                    "payload": deployment.deployment_payload(RUN_ID, 1, COMMIT)}
+        self.other = {**self.own, "id": 89, "payload": {}}
+        self.rows = []
+        self.statuses = {}
+        self.writes = []
+
+    def read(self, route):
+        if route == f"repos/{REPO}/deployments?environment=release-publish&per_page=100&page=1":
+            return self.rows
+        for ident in (89, 90):
+            if route == f"repos/{REPO}/deployments/{ident}/statuses?per_page=100&page=1":
+                return self.statuses.get(ident, [])
+        self.fail("unexpected provider read")
+
+    def post(self, route, body):
+        self.writes.append((route, body))
+        if route == f"repos/{REPO}/deployments":
+            self.rows.append(self.own)
+            return self.own
+        self.assertEqual(route, f"repos/{REPO}/deployments/90/statuses")
+        self.assertIs(body["auto_inactive"], False)
+        row = {"id": 42, "state": body["state"], "creator": self.own["creator"],
+               "deployment_url": f"https://api.github.com/repos/{REPO}/deployments/90"}
+        self.statuses[90] = [row]
+        return row
+
+    def binding(self):
+        return deployment.bind_deployment(self.read, self.post, REPO, RUN_ID, 1, COMMIT, ["CI"])
+
+    def test_automatic_active_duplicate_and_unobserved_block_before_create(self):
+        for rows, statuses in [([self.own], [{"id": 1, "state": "inactive"}]),
+                               ([self.other], []), ([self.other], [{"id": 2, "state": "pending"}]),
+                               ([self.other], [{"id": 1, "state": "success"}, {"id": 2, "state": "queued"}]),
+                               ([self.other, self.other], [{"id": 1, "state": "inactive"}]),
+                               ([self.other], [{"id": 1, "state": "inactive"}] * 100)]:
+            self.rows, self.statuses = rows, {89: statuses, 90: statuses}
+            with self.subTest(rows=rows), self.assertRaises(Failure), self.binding():
+                self.fail("ambiguous deployment reached publication")
+            self.assertEqual(self.writes, [])
+
+    def test_competitor_appearing_after_activation_blocks_and_releases_only_owned(self):
+        with self.assertRaises(Failure), self.binding() as (deployment_id, check):
+            self.assertEqual(deployment_id, 90)
+            self.rows.append(self.other)
+            check()
+        self.assertEqual([body.get("state") for _, body in self.writes], [None, "in_progress", "inactive"])
+
+    def test_create_returning_preexisting_deployment_cannot_change_its_status(self):
+        self.rows = [{**self.other, "id": 90}]
+        self.statuses = {90: [{"id": 8, "state": "inactive"}]}
+        with self.assertRaises(Failure), self.binding():
+            self.fail("ambiguous creation reached publication")
+        self.assertEqual([route for route, _ in self.writes], [f"repos/{REPO}/deployments"])
+
+    def test_mismatched_create_response_cannot_select_cleanup_target(self):
+        self.own = {**self.own, "payload": deployment.deployment_payload(99, 1, COMMIT)}
+        with self.assertRaises(Failure), self.binding():
+            self.fail("foreign deployment reached publication")
+        self.assertEqual([route for route, _ in self.writes], [f"repos/{REPO}/deployments"])
 
 
 class RouteAllowlistTests(unittest.TestCase):

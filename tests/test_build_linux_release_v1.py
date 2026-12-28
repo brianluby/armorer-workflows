@@ -72,7 +72,7 @@ def responses(candidate):
                                 if s['predicate_asset'] else None) for s in candidate.requests()}
 
 
-def observations(data, bundles):
+def observations(data, bundles, candidate):
     """Test-only platform observations bind the exact initial bundles and measured tool bytes."""
     result = {}
     for item in data['plan'].selections:
@@ -81,7 +81,7 @@ def observations(data, bundles):
                  for name, pin in data['approved_tools'][key].items()]
         tested = {'cargo-sbom': identity((data['builds'][key]/(key+'.cdx.json')).read_bytes()),
                   'dependency-policy': identity((data['policies'][key]/'policy-v1.json').read_bytes()),
-                  'platform-attestations': identity(bundles[key+'.tar.gz.provenance.sigstore.json'])}
+                  'platform-attestations': identity(candidate.subject_path(key+'.tar.gz').read_bytes())}
         result[key] = {'runner_image': 'synthetic-' + item.selection['runner'], 'tools': tools,
                        'bundles': {name: identity(raw) for name, raw in bundles.items() if name.startswith(key + '.')},
                        'coverage': [{'capability': name, 'tested_subject': subject, 'outcome': 'passed',
@@ -101,7 +101,7 @@ class LinuxReleaseTests(unittest.TestCase):
             with prepare_linux_candidate(**data) as candidate:
                 first = responses(candidate)
                 self.assertEqual(len(first), 8)
-                candidate.accept_payloads(first, observations(data, first))
+                candidate.accept_payloads(first, observations(data, first, candidate))
                 second = responses(candidate)
                 self.assertEqual(len(second), 6)
                 detached = candidate.freeze(second)
@@ -122,6 +122,7 @@ class LinuxReleaseTests(unittest.TestCase):
                     self.assertEqual(record['steps'][1]['output'], identity((directory/(key+'.tar.gz')).read_bytes()))
                     self.assertEqual(record['steps'][1]['platform_evidence'], [identity((directory/(key+'.diagnostic.json')).read_bytes())])
                     self.assertEqual({c['capability'] for c in record['coverage']}, {'dependency-policy','cargo-sbom','platform-attestations'})
+                    self.assertEqual(record['coverage'][2]['tested_subject'], record['steps'][1]['output'])
                     self.assertIsNone(record['apple_assertions'])
                 self.assertEqual(result['inventory_bundle'], identity((directory/final.INVENTORY_BUNDLE).read_bytes()))
             self.assertFalse(directory.exists())
@@ -153,24 +154,26 @@ class LinuxReleaseTests(unittest.TestCase):
 
     def test_reject_wrong_stage_cross_target_and_replayed_observations(self, clock):
         for change in ('early','missing','extra','swap','predicate','tool','attempt','platform','image','duplicate',
-                       'modified','expired','false-pass','wrong-subject','partial-coverage','stale','wrong-tool'):
+                       'modified','expired','false-pass','wrong-subject','bundle-subject','partial-coverage','stale','wrong-tool'):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
                 data = fixture(Path(root))
                 with prepare_linux_candidate(**data) as candidate:
-                    first = responses(candidate); records = observations(data, first)
+                    first = responses(candidate); records = observations(data, first, candidate)
                     row = next(iter(records.values())); a, b = list(first)[:2]
                     if change == 'missing': first.pop(a)
                     if change == 'extra': first['other'] = first[a]
                     if change == 'swap': first[a] = first[b]
                     if change == 'predicate':
                         slot = next(s for s in candidate.requests() if s['predicate_asset'])
-                        first[slot['bundle']] = bundle(slot, {'wrong': True}); records = observations(data, first)
+                        first[slot['bundle']] = bundle(slot, {'wrong': True}); records = observations(data, first, candidate)
                     if change == 'tool': row['tools'][0]['bytes']['sha256'] = 'a'*64
                     if change == 'attempt': row['run'] = {**row['run'], 'attempt': 3}
                     if change == 'platform': row['bundles'].pop(next(iter(row['bundles'])))
                     if change == 'image': row['runner_label'] = 'self-hosted'
                     if change == 'false-pass': row['coverage'][0]['outcome'] = 'unknown'
                     if change == 'wrong-subject': row['coverage'][2]['tested_subject'] = identity(b'wrong')
+                    if change == 'bundle-subject':
+                        row['coverage'][2]['tested_subject'] = identity(first[next(iter(records))+'.tar.gz.provenance.sigstore.json'])
                     if change == 'partial-coverage': row['coverage'].pop()
                     if change == 'stale': row['tools'][0]['max_age_seconds'] = 1
                     if change == 'wrong-tool': row['tools'].pop()
@@ -207,19 +210,20 @@ class LinuxReleaseTests(unittest.TestCase):
             data = fixture(Path(root))
             with prepare_linux_candidate(**data) as candidate:
                 first = responses(candidate)
-                records = observations(data, first)
+                records = observations(data, first, candidate)
                 key, other = records
+                retry = observations(data, first, candidate)
                 records[other]['tools'][0]['authentication_record'] = identity(b'wrong')
                 with self.assertRaises(Failure): candidate.accept_payloads(first, records)
                 with self.assertRaises(Failure): candidate.requests()
                 with self.assertRaises(Failure): candidate.subject_path(key+'.build.json')
-                with self.assertRaises(Failure): candidate.accept_payloads(first, observations(data, first))
+                with self.assertRaises(Failure): candidate.accept_payloads(first, retry)
 
     def test_inventory_and_detached_bundle_are_not_interchangeable(self, clock):
         with tempfile.TemporaryDirectory() as root:
             data = fixture(Path(root))
             with prepare_linux_candidate(**data) as candidate:
-                first = responses(candidate); candidate.accept_payloads(first, observations(data, first))
+                first = responses(candidate); candidate.accept_payloads(first, observations(data, first, candidate))
                 second = responses(candidate)
                 with self.assertRaises(Failure): candidate.freeze({})
                 detached = candidate.freeze(second)

@@ -11,7 +11,8 @@ All expectations come from controller-owned validated source, reviewed catalog
 and policy inputs. `ReleaseExpectation` is a structural input type, not a private
 authorization proof. There is no public workflow, command, source override,
 custom-provenance input, attestation token, Apple credential or release mutation
-in this module. Its production integration is still in progress.
+in the assembly module. The separate [protected Linux rehearsal](#protected-linux-rehearsal)
+adds a fixed issuer and a strict consumer, not general release authority.
 
 The build and package workflows must share the reviewed workflow family SHA, and
 the package workflow must exactly match the independently expected run workflow.
@@ -64,11 +65,9 @@ a release. `finish` always reports `cryptographic_release_authenticated`,
 `signing_authorized` and `publication_authorized` as false. JSON, this workspace
 object and a complete layout cannot reconstruct the private producer proof.
 
-The producer must still connect qualified run-bound transport and policy reports,
-effective source/protection gates, the mapped private OIDC proof, a pinned
-attestation action, accepted native runtime/root/catalog inputs and the strict
-consumer. Those integrations, genuine own signed positives, protected Apple
-finalization and immutable publication remain required outcomes.
+The protected path below still needs accepted independent authorities and a
+real hosted positive. Apple finalization and immutable publication remain
+separate requirements.
 
 ## Offline Linux candidate
 
@@ -92,7 +91,7 @@ A tag push or main dispatch is a context check only, not event authentication.
    binds `run`, `runner_label`, `runner_image`, all four initial `bundles`
    by byte identity, observed `tools` (including timestamps and age limits)
    and `coverage`. Explicit passed/enforced observations must cover the Cargo
-   SBOM, canonical policy envelope and archive provenance bundle respectively
+   SBOM, canonical policy envelope and final archive bytes respectively
    for `cargo-sbom`, `dependency-policy` and `platform-attestations`. Do not
    infer a pass from a bundle's shape. Supply only public metadata, never logs,
    tokens or raw scanner output. The independent consumer checks catalog pins,
@@ -104,7 +103,144 @@ A tag push or main dispatch is a context check only, not event authentication.
 
 The 26 inventory assets plus two detached files carry no authority by themselves.
 The [offline tests](../tests/test_build_linux_release_v1.py) demonstrate the
-sequence with deliberately invalid signatures. No credentialed workflow uses it.
+sequence with deliberately invalid signatures. These tests cannot authorize a
+credentialed run.
+
+## Protected Linux rehearsal
+
+[`rust-release-linux-v1.yml`](../.github/workflows/rust-release-linux-v1.yml)
+is a no-input reusable workflow, not a dispatch endpoint. It admits only the
+first attempt of `workflow_dispatch` on protected `refs/heads/main` from
+`brianluby/armorer` (ID `1398918200`), caller
+`.github/workflows/armorer-linux-rehearsal.yml`. It never checks out caller
+code. The reviewed caller must run `build` (`rust-build-v3.yml`) and `policy`
+(`rust-policy-v1.yml`) without write or OIDC permissions, then `linux` calling
+this workflow at the **same reviewed full commit**. Only `linux` needs
+`actions: read`, `checks: read`, `contents: read`, `id-token: write` and
+`attestations: write`. Do not inherit secrets. The `release-signing` environment
+is used for review, not Apple credentials. No release, tag, registry, package
+or repository-content write is granted. A successful invocation does create
+GitHub attestations and public Sigstore transparency records. A later failure
+cannot retract an already issued attestation; a partial set is never a release.
+
+The only selections are `armorer-cli--x86_64-unknown-linux-gnu--baseline`
+and `armorer-cli--aarch64-unknown-linux-gnu--baseline`: CLI package and binary
+`armorer`, Rust 1.95.0, default features, no extra features. No source archive,
+Apple build, arbitrary predicate, extra artifact or PR qualification is allowed.
+Only the four build/policy artifacts may exist in the run during collection.
+
+### Independent approval before the job starts
+
+A reviewer must independently validate the exact caller and reusable commits,
+source tree, approved native-v4 verifier, roots, catalog, policy, tool observations
+and run-specific evidence. The protected environment supplies
+`ARMORER_TRUST_ARTIFACT_ID` for the separate trust archive and
+`ARMORER_LINUX_APPROVAL_SHA256` for its exact `approval.json`. These are not
+workflow inputs. Prepare this independent archive **after** measuring both builds
+and policy results and **before** admitting the protected job. It must not be an
+extra build artifact in this run. The runtime provisioner authenticates the
+entire input set including `node`, `intent.json` and
+`authentication-record.json`, `runtime.tar`, `cyclonedx`, `trusted_root.json` and
+`trusted/armorer-verification-context-v4.json` before use. A serialized proof,
+CI success, an unreviewed digest or an independently unverified root is not an
+approval. A reviewer must never approve by copying values offered by a builder.
+
+Prepare the two native candidates in an independent protected main dispatch
+of Armorer's `runtime-linux.yml`. From an already reviewed workflow checkout,
+run `python3 -m armorer_runtime.linux_qualification_v2 --help` for the operator
+arguments: the exact qualified `gh` path, original run and workflow IDs,
+reviewed source commit, workflow SHA-256, Cargo.lock SHA-256 and byte count,
+and a new evidence directory. The tool checks both successful jobs, the
+provider ZIPs, both ELF files and the original attempt. Review the resulting
+`runtime-distribution-v2.json`, its authentication record and common USTAR
+archive independently. The tool does not approve any of these bytes.
+
+The separate GitHub artifact must be named `linux-trust-run-<id>-attempt-1`
+for the rehearsal run, stored by a different run on the same main commit.
+It contains only regular files: the six top-level inputs above, plus
+`trusted/{armorer.toml,armorer.lock,Cargo.lock,catalog.json,verification-policy.json,armorer-verification-context-v4.json}`
+and `approval.json`. The latter has exactly `schema_version: 1`, integer
+`run_id`, `attempt: 1`, source `commit`, Unix `expires_at`, and `files` mapping
+every other relative path to its exact `{sha256,size}` identity. No secret
+or credential files belong in this artifact. The independent reviewer must
+check both the package and the exact digest in the environment approval.
+
+`intent.json` is bounded to 16 MiB and has exactly these fields:
+
+- `schema_version`: `1`; `subject_mode`: the approved GitHub OIDC `immutable`
+  or `legacy` subject format. This does not select a verifier edition.
+- `mapping`: the [mapped producer](mapped-producer-context-v1.md) mapping only,
+  including exact independent source, workflow ID and name, complete referenced
+  workflow list (including nested CI), original and triggering actors, caller
+  digest, `job_name: "linux / attest"`, `runner_label: "ubuntu-24.04"`,
+  `qualification_only: false` and the exact `release-signing` environment.
+  Provider IDs are decimal strings. No check-run ID or OIDC claim is an input.
+- `source_inputs`: complete reviewed path-to-`{sha256,size}` map used by the
+  [combined collector](combined-handoff-v1.md); `project_policy`: the reviewed
+  effective `ci-policy.toml` record, without advisory exceptions.
+- `writers`: each of the two selection keys maps to `build_job_id` and
+  `policy_job_id` (decimal strings) and the independently observed build
+  `runner_image`. Match images to these writer IDs; a runner label alone is not
+  an image observation.
+
+The native-v4 context independently fixes the workflow family, every signer,
+source and runtime bytes, catalog, selection and exact tool/evidence requirements.
+Tool `observed_at` values must be real observations, not approval timestamps.
+The two build tools and four policy tools use `name--target` pins and times
+inside the corresponding producer window. The entire window must fall within
+the live, authenticated uploader job's start and completion. Both retained
+Cargo graphs must have exactly their own approved `root_features` before the
+first issuance. The `attest` action pin covers the
+byte identity of the canonical JSON map from `index.js`, `50.index.js`,
+`606.index.js` and `package.json` to each file's `{sha256,size}` in the reviewed
+[action distribution](https://github.com/actions/attest/tree/f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6/dist).
+Use sorted keys, no spaces and one trailing newline. Recompute all identities
+independently. In particular `platform-attestations` tests the independently
+packaged **archive**, not a predicted signature. All four actual initial
+bundle identities per selection are bound separately in the diagnostic.
+
+The [environment checks](controller-context-v1.md) must see the exact reviewer
+set, self-review prevention, `main` and `v*` policies and explicit admin bypass
+disabled. A missing bypass field is **unknown**, not an authorization. The
+[review history](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run)
+must contain exactly one approval for that environment from a reviewed User
+other than either actor, with comment `armorer-linux-v1 sha256:` immediately
+followed by the approved lowercase digest. Run history is not attempt-specific;
+reruns are rejected. The reviewer must independently confirm effective protected
+ref and environment enforcement, immutable runner startup, trust and authority
+before approval. If any required account, protection, native API read, pinned
+bridge, artifact or authority is unavailable, **do not enable this workflow**.
+No such live approval or successful signed rehearsal is asserted here.
+
+### Issuance and handoff
+
+The pinned runner bridge forwards only required platform variables to isolated
+Python. The [issuer](../armorer_runtime/linux_issuer_v1.py) joins both combined
+handoffs to private uploader proofs and the [mapped OIDC proof](mapped-producer-context-v1.md)
+inside a byte-qualified Node process. It rechecks the approval, native verifier,
+subject and proof freshness before each signature. It invokes the pinned
+`actions/attest` entry directly so the proofs never need to cross workflow
+steps. Only a single local subject name and measured digest are passed; default
+provenance comes from the action, and the two SBOM requests use the matching
+complete `.cdx.json` document. There is no custom provenance input.
+
+The bridge supervises one owned process group for Python, the issuer worker and
+its signing children. It forwards cancellation and kills surviving group members
+on supervisor exit. Allow for repeated live reads: each round requires at least
+one fresh mapped-producer and writer join, and slower rounds can require more.
+At roughly 180 REST reads per join, six joins alone can exceed the standard
+[GitHub Actions token budget](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#primary-rate-limit-for-github_token-in-github-actions)
+of 1,000 requests per repository per hour. The actual budget and latency need
+hosted qualification. Exhaustion or stale proofs stop the run, never authorize
+reusing expired observations or switching credentials.
+
+The independent native verifier must accept all eight initial bundles before
+the six evidence subjects are exposed, then all six evidence bundles before
+the inventory is frozen. The detached inventory provenance is last. Only after
+full `verify-release` succeeds does the job retain the flat 28-file candidate as
+`linux-release-run-<run-id>-attempt-1` for seven days. Downstream readers must
+verify it again against their own approved context; artifact storage and this
+workflow grant no publication authority.
 
 ## Validation
 

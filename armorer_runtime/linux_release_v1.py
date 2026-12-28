@@ -43,6 +43,11 @@ def _observations(item, row, run, bundles, subjects, approved, now):
     final._fields(row, {'runner_image', 'runner_label', 'tools', 'coverage', 'bundles', 'run'})
     require(row['runner_label'] == item.selection['runner'] and final._json(row['run']) == final._json(run)
             and final._json(row['bundles']) == final._json(bundles), 'Linux observation identity mismatch')
+    _validate_requirements(row, subjects, approved, now)
+
+
+def _validate_requirements(row, subjects, approved, now):
+    """Check independent tool observations and exact coverage subjects before any issuance."""
     tools = row['tools']
     require(type(tools) is list and 1 <= len(tools) <= 128, 'invalid Linux tool set')
     names = set()
@@ -144,7 +149,7 @@ class _Candidate:
             bound = {s['bundle']: identity(bundles[s['bundle']]) for s in slots if s['subject'].startswith(key + '.')}
             subjects = {'cargo-sbom': _identity(self._assembly.subject_path(key + '.cdx.json'), final.MAX_METADATA),
                         'dependency-policy': self._reports[key],
-                        'platform-attestations': bound[key + '.tar.gz.provenance.sigstore.json']}
+                        'platform-attestations': self._assembly.packaging(key)['output']}
             _observations(item, row, self._plan.inputs['run'], bound, subjects, self._approved_tools[key], now)
             for tool in row['tools']:
                 if tool['max_age_seconds'] is not None:

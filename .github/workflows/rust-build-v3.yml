@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   ci:
-    uses: brianluby/armorer-workflows/.github/workflows/rust-ci.yml@d544078095902bb9d29d9770959bad706de8e8bd
+    uses: brianluby/armorer-workflows/.github/workflows/rust-ci.yml@7e0a3cedab0d2c7548290267c43fe21a5bff8a9e
 
   prepare:
     needs: ci
