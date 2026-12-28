@@ -1,0 +1,5 @@
+name: Armorer Linux issuer
+description: Run the fixed nonpublishing producer with runner-provided artifact service scope
+runs:
+  using: node24
+  main: index.mjs
