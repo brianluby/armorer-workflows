@@ -1,11 +1,12 @@
 /** Runner artifact scope is available to JavaScript actions, not ordinary script steps. */
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
 const env = { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' };
 for (const key of ['GITHUB_ACTIONS', 'GITHUB_JOB', 'GITHUB_EVENT_NAME', 'GITHUB_EVENT_PATH', 'GITHUB_SERVER_URL',
   'GITHUB_REPOSITORY', 'GITHUB_REPOSITORY_ID', 'GITHUB_REF', 'GITHUB_REF_PROTECTED', 'GITHUB_SHA',
   'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT', 'RUNNER_TEMP',
+  'GITHUB_WORKFLOW', 'GITHUB_ACTION', 'GITHUB_ACTOR', 'GITHUB_RUN_NUMBER',
   'ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_RESULTS_URL', 'ACTIONS_RUNTIME_TOKEN',
   'ARMORER_WORKFLOW_READ_TOKEN', 'ARMORER_WORKFLOW_SHA', 'ARMORER_TRUST_ARTIFACT_ID', 'ARMORER_LINUX_APPROVAL_SHA256']) {
   const value = process.env[key];
@@ -22,7 +23,32 @@ if (env.GITHUB_REPOSITORY !== 'brianluby/armorer' || env.GITHUB_REPOSITORY_ID !=
 env.TMPDIR = env.RUNNER_TEMP + '/armorer-linux';
 const root = join(process.env.GITHUB_WORKSPACE, 'runtime-source');
 const code = 'import sys; sys.path.insert(0,sys.argv.pop()); from armorer_runtime.linux_issuer_v1 import main; main()';
-const result = spawnSync('/usr/bin/python3', ['-IB', '-c', code, root], {
-  env, cwd: root, stdio: 'ignore', timeout: 2700000, killSignal: 'SIGKILL'
+// The Python supervisor, signing worker and action must share this owned group.
+// Never leave a signing child running after its supervisor exits or times out.
+const child = spawn('/usr/bin/python3', ['-IB', '-c', code, root], {
+  env, cwd: root, detached: true, stdio: 'ignore'
 });
-if (result.status !== 0) throw new Error('Protected Linux issuer rejected the attempt');
+function stop(signal) {
+  if (!child.pid) return;
+  try { process.kill(-child.pid, signal); }
+  catch (error) { if (error.code !== 'ESRCH') throw error; }
+}
+let grace;
+function cancel() {
+  if (grace) return;
+  process.exitCode = 1;
+  stop('SIGTERM');
+  grace = setTimeout(() => stop('SIGKILL'), 95000);
+}
+const timeout = setTimeout(cancel, 2700000);
+process.on('SIGTERM', cancel);
+process.on('SIGINT', cancel);
+child.on('error', cancel);
+child.once('close', status => {
+  clearTimeout(timeout);
+  clearTimeout(grace);
+  process.off('SIGTERM', cancel);
+  process.off('SIGINT', cancel);
+  stop('SIGKILL');
+  if (status !== 0) process.exitCode = 1;
+});
