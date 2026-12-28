@@ -4,13 +4,12 @@ Status: prepared for hosted validation and human review. This is a non-publishin
 unsigned rehearsal; all release and signing authority remains unavailable.
 
 The additional `rehearsal-policy-v1.yml` caller invokes `rust-policy-v1.yml` at
-`59a2e782150abff3f995682013d514e6865d8dfb`, the reviewed independent observation
-implementation. The root `armorer.lock` pins that same runtime commit. All three
-builder callers explicitly move to that SHA because one root lock requires the
-same executing runtime for every caller. Their versioned workflow files, builder
-and CI helpers, and legacy tool catalog are byte-identical to the previous pinned
-runtime. This advances the shared source pin without changing the v1/v2/v3 output
-contracts. Mixing the old builder pin with the new lock correctly fails.
+`70487e32d0fd46c48c6ca2a85a755b1c4b1d3cfb`. The root `armorer.lock`, all three
+builder callers and both combined producers require the same executing runtime.
+Mixing an older runtime with the new lock fails. The tool catalog and v1/v2/v3
+output contracts are unchanged. The bootstrap builder's nested C1 classification
+does not apply to independent policy observations, which still require an empty
+scanner report.
 
 Unlike the development qualification's temporary fixture repository and synthetic
 run identities, this caller checks the actual clean GitHub source checkout and

@@ -18,7 +18,7 @@ from armorer_runtime.transport_tools_v1 import install_gh
 from armorer_runtime.policy_transport_v1 import ExpectedPolicyRun
 from combined_handoff_diagnostics_v1 import PHASES, failure_line
 
-RUNTIME = '59a2e782150abff3f995682013d514e6865d8dfb'
+RUNTIME = '70487e32d0fd46c48c6ca2a85a755b1c4b1d3cfb'
 REPOSITORY = 'brianluby/armorer-workflows'
 REPOSITORY_ID = 1398918288
 CALLER = '.github/workflows/rehearsal-combined-v1.yml'

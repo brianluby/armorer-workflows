@@ -15,10 +15,10 @@ concurrency:
 
 jobs:
   build:
-    uses: brianluby/armorer-workflows/.github/workflows/rust-build-v3.yml@59a2e782150abff3f995682013d514e6865d8dfb
+    uses: brianluby/armorer-workflows/.github/workflows/rust-build-v3.yml@70487e32d0fd46c48c6ca2a85a755b1c4b1d3cfb
 
   policy:
-    uses: brianluby/armorer-workflows/.github/workflows/rust-policy-v1.yml@59a2e782150abff3f995682013d514e6865d8dfb
+    uses: brianluby/armorer-workflows/.github/workflows/rust-policy-v1.yml@70487e32d0fd46c48c6ca2a85a755b1c4b1d3cfb
 
   collect:
     needs: [build, policy]
@@ -43,11 +43,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: brianluby/armorer-workflows
-          ref: 59a2e782150abff3f995682013d514e6865d8dfb
+          ref: 70487e32d0fd46c48c6ca2a85a755b1c4b1d3cfb
           path: producer-runtime
           persist-credentials: false
       - name: Qualify actual complete build-policy archives and uploader bindings
-        uses: brianluby/armorer-workflows/.github/actions/qualify-combined-handoff-v1@338ce64caf39c3531798ba16b5355a63f3e5f74d
+        uses: brianluby/armorer-workflows/.github/actions/qualify-combined-handoff-v1@e9f36b1afb67d3f16090e8feffe7c6911c687cf7
         env:
           ARMORER_WORKFLOW_READ_TOKEN: ${{ github.token }}
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
