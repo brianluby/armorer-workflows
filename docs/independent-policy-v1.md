@@ -40,8 +40,12 @@ Failed diagnostics remain private and no passing report is uploaded.
 Cargo-deny uses the existing exact project policy translation, a private Cargo home,
 the explicit target/features and a selected member manifest. Its scope is the Cargo
 workspace under those arguments, including development/build dependencies; it is
-not a minimal selected SBOM graph claim. A successful fresh fetch into a new private
-database precedes an offline check of advisories, licenses, sources and bans.
+not a minimal selected SBOM graph claim. As in [CI](ci.md), the locked prefetch
+covers all platforms needed for offline metadata, not just the selected host.
+A successful fresh fetch into a new private database precedes a locked offline
+check of advisories, licenses, sources and bans. Failures identify the CI dependency
+stage or the observation-specific `advisory-snapshot`, `cargo-deny-report` or
+`advisory-recheck` stage without printing tool diagnostics.
 [JSON summary statistics](https://embarkstudios.github.io/cargo-deny/cli/check.html)
 must cover all four checks with zero errors. Policy-permitted warnings remain
 warnings; caller suppressions and implicit exceptions are rejected. The project

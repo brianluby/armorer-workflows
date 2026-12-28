@@ -1,5 +1,6 @@
 """Independent report boundaries and real native no-build policy qualification."""
 
+import contextlib
 import copy
 import io
 import json
@@ -175,6 +176,50 @@ class ReportBoundaryTests(unittest.TestCase):
                         policy.capture([sys.executable, "-I", "-c", "import sys;sys." + stream + ".write('x'*1024)"], root, {})
             with self.assertRaises(common.Failure):
                 policy.capture([sys.executable, "-I", "-c", "import time;time.sleep(30)"], root, {}, timeout=0)
+
+    def test_offline_policy_fetches_all_targets_but_checks_only_selected_features_and_target(self):
+        """A failed offline check must disclose its stage, never tool output or the selected path."""
+        root = Path(__file__).resolve().parent.parent / "fixtures/ci-workspace"
+        manifest = root / "service/Cargo.toml"
+        case = {"package": "fixture-service", "target": tools.platform_target(), "toolchain": "1.95.0",
+                "default_features": False, "features": ["json"]}
+        project = common.Project(root, {}, {"workspace": {"packages": [{"name": "fixture-service"}],
+            "inputs": {"service/Cargo.toml": common.sha256(manifest.read_bytes())}}}, [case])
+        commands = []
+
+        def capture(arguments, *args, **kwargs):
+            """Keep the external scanner processes and advisory service outside the test."""
+            if arguments[0] in ("cargo", "cargo-deny"):
+                commands.append(arguments)
+                if "check" in arguments:
+                    raise common.Failure("sensitive diagnostic\n" * 1000)
+            return b"[]", b""
+
+        qualified = {name: mock.Mock(path=Path(name)) for name in pins.NAMES}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(policy, "capture", capture), \
+                mock.patch.object(policy, "database_snapshot", return_value=b"snapshot"), \
+                self.assertRaises(common.Failure) as caught:
+            policy.checks(project, case, qualified, Path(directory), {})
+        argv = ["policy-v1", "--root", "source", "--armorer", "validator", "--artifact-id", "id", "--output", "reports"]
+        environment = dict.fromkeys(("GITHUB_REPOSITORY", "GITHUB_SHA", "ARMORER_RUNTIME_COMMIT", "GITHUB_RUN_ID",
+                                     "GITHUB_RUN_ATTEMPT", "GITHUB_EVENT_NAME", "GITHUB_REF"), "fixture")
+        for error, stage in ((caught.exception, "cargo-deny-offline-check failed\n"),
+                             (common.Failure("sensitive diagnostic"), "")):
+            output = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, environment), \
+                    mock.patch.object(policy, "produce", side_effect=error), \
+                    contextlib.redirect_stderr(output), contextlib.redirect_stdout(output):
+                self.assertEqual(policy.main(), 1)
+            self.assertEqual(output.getvalue(), stage + "Armorer policy observation failed; no retained passing report.\n")
+        fetch, refresh, check = commands
+        self.assertEqual(fetch, ["cargo", "fetch", "--locked", "--manifest-path", str(manifest)])
+        self.assertEqual(refresh[-2:], ["fetch", "all"])
+        self.assertIn("--locked", check)
+        self.assertIn("--offline", check)
+        self.assertEqual(check[check.index("--target") + 1], case["target"])
+        self.assertIn("--no-default-features", check)
+        self.assertEqual(check[check.index("--features") + 1], "json")
+        self.assertEqual(check[-4:], ["advisories", "licenses", "sources", "bans"])
 
     def test_context_rejects_unsafe_trigger_crossrun_and_moving_runtime(self):
         """A policy context requires explicit bounded immutable observations and an unprivileged event."""

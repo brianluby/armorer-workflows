@@ -274,24 +274,24 @@ def checks(project: common.Project, case: dict, qualified: dict[str, pins.Qualif
         "--no-color", "--timeout", "120", "--report-format", "json", "--report-path", "-"], scratch, environment)
     for name, data in reports.items():
         passing_report(name, data)
-    generated = scratch / "deny.toml"
-    generated.write_text(ci.deny_configuration(policy, scratch / "advisory-db"))
-    manifest = common.member_manifest(project, case["package"])
-    arguments = ["--locked", "--config", str(generated), "--manifest-path", str(manifest),
-                 "--target", case["target"], *common.cargo_flags(case)]
-    capture(["cargo", "fetch", "--locked", "--manifest-path", str(manifest), "--target", case["target"]],
-            scratch, environment, timeout=900)
-    # A failed fetch never reaches the offline check or creates a report artifact.
-    require(not (scratch / "advisory-db").exists(), "policy requires a fresh private advisory database")
-    tool_report(qualified["cargo-deny"], [*arguments, "fetch", "all"], scratch, environment, timeout=900)
+    fetch, arguments = ci.dependency_commands(project, case, policy, scratch)
+    with ci.dependency_stage("cargo-fetch"):
+        capture(fetch, scratch, environment, timeout=900)
+    with ci.dependency_stage("cargo-deny-fetch"):
+        require(not (scratch / "advisory-db").exists(), "policy requires a fresh private advisory database")
+        tool_report(qualified["cargo-deny"], [*arguments, "fetch", "all"], scratch, environment, timeout=900)
     fetched_at = int(time.time())
-    database_before = database_snapshot(scratch / "advisory-db", environment, fetched_at, int(time.time()))
-    reports["cargo-deny.jsonl"] = tool_report(qualified["cargo-deny"], [*arguments, "--offline", "--format", "json",
-        "check", "--show-stats", "advisories", "licenses", "sources", "bans"], scratch, environment,
-        stderr_report=True, timeout=900)
-    passing_report("cargo-deny.jsonl", reports["cargo-deny.jsonl"])
-    require(database_before == database_snapshot(scratch / "advisory-db", environment, fetched_at, int(time.time())),
-            "advisory data changed during check")
+    with ci.dependency_stage("advisory-snapshot"):
+        database_before = database_snapshot(scratch / "advisory-db", environment, fetched_at, int(time.time()))
+    with ci.dependency_stage("cargo-deny-offline-check"):
+        reports["cargo-deny.jsonl"] = tool_report(qualified["cargo-deny"], [*arguments, "--offline", "--format", "json",
+            "check", "--show-stats", "advisories", "licenses", "sources", "bans"], scratch, environment,
+            stderr_report=True, timeout=900)
+    with ci.dependency_stage("cargo-deny-report"):
+        passing_report("cargo-deny.jsonl", reports["cargo-deny.jsonl"])
+    with ci.dependency_stage("advisory-recheck"):
+        require(database_before == database_snapshot(scratch / "advisory-db", environment, fetched_at, int(time.time())),
+                "advisory data changed during check")
     reports["advisory-db.json"] = database_before
     return reports, policy
 
@@ -461,7 +461,9 @@ def main() -> int:
         produce(args.root, args.armorer, args.artifact_id, args.output, expected)
         print("Armorer policy observation retained; protected finalization is not authorized.")
         return 0
-    except (Failure, BuildError, OSError, ValueError, KeyError, TypeError, RecursionError):
+    except (Failure, BuildError, OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        if isinstance(error, ci.DependencyFailure):
+            print(error, file=sys.stderr)
         print("Armorer policy observation failed; no retained passing report.", file=sys.stderr)
         return 1
 

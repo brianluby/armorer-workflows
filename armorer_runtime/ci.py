@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 import hashlib
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -434,18 +436,40 @@ def has_doctest_target(package: dict) -> bool:
     return any({"lib", "rlib", "proc-macro"}.intersection(target["kind"]) for target in package["targets"])
 
 
-def run_policy(project: common.Project, case: dict, policy: dict, binary: Path, scratch: Path,
-               env: dict[str, str], runner=common.run) -> None:
+class DependencyFailure(Failure):
+    """Only fixed dependency stage names may reach the policy observation log."""
+
+
+@contextmanager
+def dependency_stage(name: str):
+    """Never render process output, arguments, paths or nested exception text."""
+    try:
+        yield
+    except (Failure, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, RecursionError):
+        raise DependencyFailure(name + " failed") from None
+
+
+def dependency_commands(project: common.Project, case: dict, policy: dict, scratch: Path) -> tuple[list[str], list[str]]:
+    """Offline metadata needs all locked platforms before cargo-deny filters the graph."""
     generated = scratch / "deny.toml"
     generated.write_text(deny_configuration(policy, scratch / "advisory-db"))
     manifest = common.member_manifest(project, case["package"])
-    arguments = [str(binary), "--locked", "--config", str(generated), "--manifest-path", str(manifest),
-                 "--target", case["target"], *common.cargo_flags(case)]
-    runner(["cargo", "fetch", "--locked", "--manifest-path", str(manifest), "--target", case["target"]],
-           cwd=scratch, env=env)
-    # A failed fresh update stops here. Offline check cannot silently reuse stale DBs.
-    runner([*arguments, "fetch", "all"], cwd=scratch, env=env)
-    runner([*arguments, "--offline", "check", "advisories", "licenses", "sources", "bans"], cwd=scratch, env=env)
+    fetch = ["cargo", "fetch", "--locked", "--manifest-path", str(manifest)]
+    deny = ["--locked", "--config", str(generated), "--manifest-path", str(manifest),
+            "--target", case["target"], *common.cargo_flags(case)]
+    return fetch, deny
+
+
+def run_policy(project: common.Project, case: dict, policy: dict, binary: Path, scratch: Path,
+               env: dict[str, str], runner=common.run) -> None:
+    fetch, arguments = dependency_commands(project, case, policy, scratch)
+    with dependency_stage("cargo-fetch"):
+        runner(fetch, cwd=scratch, env=env)
+    with dependency_stage("cargo-deny-fetch"):
+        runner([str(binary), *arguments, "fetch", "all"], cwd=scratch, env=env)
+    with dependency_stage("cargo-deny-offline-check"):
+        runner([str(binary), *arguments, "--offline", "check", "advisories", "licenses", "sources", "bans"],
+               cwd=scratch, env=env)
 
 
 def main() -> int:

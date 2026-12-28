@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import shutil
+import subprocess
 import time
 import tomllib
 import unittest
@@ -145,7 +146,7 @@ pub fn armor(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input 
             with self.assertRaises(common.Failure):
                 common.run(commands[1], cwd=root, env=env)
 
-    def test_fresh_advisory_outage_prevents_offline_fallback(self):
+    def test_dependency_failures_identify_only_the_failed_stage_and_stop(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             write_policy(root)
@@ -154,17 +155,54 @@ pub fn armor(input: proc_macro::TokenStream) -> proc_macro::TokenStream { input 
             manifest.write_bytes(data)
             project = common.Project(root, {}, {"workspace": {"packages": [{"name": "sample"}], "inputs": {
                 "Cargo.toml": common.sha256(data)}}}, [])
-            calls = []
-            def outage(command, **kwargs):
-                calls.append(command)
-                if "fetch" in command and "all" in command:
-                    raise common.Failure("fixed command failed")
-            case = {"package": "sample", "target": "x86_64-unknown-linux-gnu", "default_features": False, "features": []}
-            with self.assertRaises(common.Failure):
-                ci.run_policy(project, case, ci.load_policy(root), Path("/trusted/cargo-deny"), root, {}, runner=outage)
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(calls[0][0:3], ["cargo", "fetch", "--locked"])
-            self.assertFalse(any("check" in command for command in calls))
+            case = {"package": "sample", "target": "x86_64-unknown-linux-gnu", "default_features": False, "features": ["json"]}
+            binary = Path("/trusted/cargo-deny")
+            deny = [str(binary), "--locked", "--config", str(root / "deny.toml"), "--manifest-path", str(manifest),
+                    "--target", case["target"], "--no-default-features", "--features", "json"]
+            expected = [["cargo", "fetch", "--locked", "--manifest-path", str(manifest)],
+                        [*deny, "fetch", "all"],
+                        [*deny, "--offline", "check", "advisories", "licenses", "sources", "bans"]]
+            failures = [("cargo-fetch", OSError("sensitive path")),
+                        ("cargo-deny-fetch", common.Failure("sensitive diagnostic\n" * 1000)),
+                        ("cargo-deny-offline-check", subprocess.TimeoutExpired(["sensitive command"], 1))]
+            for index, (stage, error) in enumerate(failures):
+                calls = []
+
+                def outage(command, **kwargs):
+                    calls.append(command)
+                    if len(calls) == index + 1:
+                        raise error
+
+                with self.subTest(stage=stage):
+                    with self.assertRaises(common.Failure) as caught:
+                        ci.run_policy(project, case, ci.load_policy(root), binary, root, {}, runner=outage)
+                    self.assertEqual(calls, expected[:index + 1])
+                    self.assertEqual(str(caught.exception), stage + " failed")
+
+    @unittest.skipUnless(os.environ.get("ARMORER_TEST_NETWORK") == "1", "requires public registry access")
+    def test_cold_fetch_covers_foreign_dependencies_for_offline_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            root = scratch / "source"
+            shutil.copytree(Path(__file__).resolve().parent.parent / "fixtures/ci-workspace", root)
+            # Keep the existing lock but make its registry dependency foreign to every supported host.
+            manifest = root / "service/Cargo.toml"
+            manifest.write_text(manifest.read_text().replace("[dependencies]", "[target.'cfg(windows)'.dependencies]"))
+            project = common.Project(root, {}, {"workspace": {"packages": [{"name": "fixture-service"}],
+                "inputs": {"service/Cargo.toml": common.sha256(manifest.read_bytes())}}}, [])
+            case = {"package": "fixture-service", "target": tools.platform_target(), "default_features": False, "features": ["json"]}
+            cargo_home = scratch / "cargo"
+            cargo_home.mkdir()
+            env = common.cargo_environment("1.95.0", cargo_home, scratch / "target")
+            fetch, _ = ci.dependency_commands(project, case, ci.load_policy(root), scratch)
+            common.run(fetch, cwd=scratch, env=env)
+            metadata = common.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1",
+                "--manifest-path", str(manifest), "--no-default-features", "--features", "json"],
+                cwd=scratch, env=env, capture=True)
+            packages = {package["name"]: package for package in common.strict_json(metadata)["packages"]}
+            self.assertIn("serde_json", packages)
+            self.assertIn(("serde_json", "cfg(windows)"),
+                          {(dep["name"], dep["target"]) for dep in packages["fixture-service"]["dependencies"]})
 
     def test_scanner_flags_disable_caller_suppressions(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -92,10 +92,12 @@ reason = "Reviewed impact and tracked remediation"
 expires = "2026-10-15"
 ```
 
-Generated Cargo-deny configuration is outside source. Dependency bytes are first
-fetched with `cargo fetch --locked` for the selected manifest/target. All advisory,
+Generated Cargo-deny configuration is outside source. For the selected manifest,
+[`cargo fetch --locked`](https://doc.rust-lang.org/cargo/commands/cargo-fetch.html)
+fetches all locked platforms. Offline metadata can need macOS-only crates even
+on Linux. The broader cache does not change the selected policy graph. All advisory,
 registry and standard-replacement feeds are freshly fetched; failures stop CI.
-Then offline Cargo-deny checks advisories, licenses, sources and bans with a fixed
+Then locked, offline Cargo-deny checks advisories, licenses, sources and bans with a fixed
 one-day RustSec fetch-age ceiling. There is no stale-data fallback or permissive
 private-repository downgrade. All vulnerability/unsound advisories, yanked crates
 and unmaintained dependencies fail unless the restricted exception applies.
@@ -106,6 +108,11 @@ It removed `--disable-fetch` and accepts `fetch db/index/std-replacement/all`.
 The published binary was tested; runtime uses global `--offline` after fresh fetch.
 Policy graphs are rooted at each discovered member manifest with its explicit
 target/default/declared features, never blanket `--workspace --all-features`.
+
+Dependency failures identify the stage only: `cargo-fetch` (locked dependency
+cache), `cargo-deny-fetch` (fresh feeds), or `cargo-deny-offline-check` (policy
+check). The stage does not distinguish a policy violation from a tool error.
+Investigate privately; no command output, paths or arguments are printed.
 
 ## Gates and reviewed tools
 
@@ -208,7 +215,8 @@ Build the helper in a clean trusted workflows checkout using its default target:
 Run `python3 -m unittest discover -s tests -p 'tests_*.py'` for boundary tests.
 Set `ARMORER_TEST_TOOLS` to a directory of verified native tools to enable real
 scanner failures, including real Gitleaks classification and trust-boundary
-regressions; `ARMORER_TEST_NETWORK=1` additionally runs live RustSec freshness,
+regressions; `ARMORER_TEST_NETWORK=1` additionally checks offline metadata for a
+foreign-platform dependency with an empty Cargo cache, live RustSec freshness,
 registry license checks, denied-license and stale-feed failures, and locked native
 tests/lints for all three profiles. Hosted development CI runs these on all three
 runner platforms. The separate `rehearsal.yml` calls the no-input [unsigned
