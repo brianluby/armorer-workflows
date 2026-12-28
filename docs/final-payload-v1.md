@@ -70,6 +70,42 @@ attestation action, accepted native runtime/root/catalog inputs and the strict
 consumer. Those integrations, genuine own signed positives, protected Apple
 finalization and immutable publication remain required outcomes.
 
+## Offline Linux candidate
+
+`armorer_runtime.linux_release_v1.prepare_linux_candidate` is the internal
+credential-free path for one executable on **both** GNU Linux targets. Supply
+an independent `ReleaseExpectation`, `CombinedRun`, exact keyed build and
+policy directories, source and runtime inputs, policy catalog and project
+policy as for `collect_producer_handoffs`. Pass `approved_tools` separately:
+per selection, map every reviewed native catalog pin name to `kind`, `version`,
+`bytes` and `authentication_record`. Native build and policy tool names use
+`name--target`; policy authentication identities cover canonical provider
+record JSON including its newline. These inputs must come from the controller,
+not the offered records. Exceptions and PR qualification are unsupported.
+A tag push or main dispatch is a context check only, not event authentication.
+
+1. Inside the context, `requests()` describes eight initial slots. Use
+   `subject_path(name)` for each subject and the indicated SBOM predicate
+   asset. Supply one offline bundle per slot, never a multi-subject bundle.
+2. Call `accept_payloads(bundles, observations)` with raw bytes keyed by bundle
+   name and independent observations keyed by selection. Each observation
+   binds `run`, `runner_label`, `runner_image`, all four initial `bundles`
+   by byte identity, observed `tools` (including timestamps and age limits)
+   and `coverage`. Explicit passed/enforced observations must cover the Cargo
+   SBOM, canonical policy envelope and archive provenance bundle respectively
+   for `cargo-sbom`, `dependency-policy` and `platform-attestations`. Do not
+   infer a pass from a bundle's shape. Supply only public metadata, never logs,
+   tokens or raw scanner output. The independent consumer checks catalog pins,
+   required coverage, signer and freshness against its own approved context.
+3. Collect the six metadata responses from the next `requests()` round. Pass
+   them to `freeze(bundles)` and use its single inventory slot last. `finish`
+   takes that detached bundle and returns the private directory and unverified
+   receipt. Consume within the context; on rejection discard the whole attempt.
+
+The 26 inventory assets plus two detached files carry no authority by themselves.
+The [offline tests](../tests/test_build_linux_release_v1.py) demonstrate the
+sequence with deliberately invalid signatures. No credentialed workflow uses it.
+
 ## Validation
 
 Failure-oriented tests exercise complete sets, cross-run/source/input changes,

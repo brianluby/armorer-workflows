@@ -118,9 +118,20 @@ def _expansion_size(path, kind, selection):
         return sum(entry.file_size for entry in entries)
 
 
+def _paired_policy(build_directory, policy_directory, item, expected, inputs, now):
+    """Bind the verified build's entire source tree to the independently checked policy report."""
+    source_inputs, runtime_inputs, catalog, project_policy = inputs
+    envelope = policy.verify(policy_directory, expected.policy.context(), item.selection,
+                             source_inputs, runtime_inputs, catalog, project_policy, now=now)
+    inventory = parse_json(policy.regular(build_directory / "inventory.json", build_v3.MAX_METADATA))
+    require(inventory["source_input_sha256"] == {name: identity["sha256"] for name, identity in source_inputs.items()},
+            "combined build source tree differs from independent policy source")
+    return envelope
+
+
 def _semantics(build_directories, policy_directories, items, expected, inputs, now):
     """Check both report semantics and unchanged downloaded leaves, without executing build artifacts."""
-    source_inputs, runtime_inputs, catalog, project_policy = inputs
+    project_policy = inputs[-1]
     result = {}
     oldest = now
     for item in items:
@@ -128,11 +139,7 @@ def _semantics(build_directories, policy_directories, items, expected, inputs, n
         handoff = build_v3.verify_handoff_v3(build_directories[key], item.selection, item.context, item.input_sha256,
                                             item.root_component_name, item.package_version, item.tool_sha256,
                                             max_age_seconds=expected.build.max_age_seconds, now=now)
-        envelope = policy.verify(policy_directories[key], expected.policy.context(), item.selection,
-                                 source_inputs, runtime_inputs, catalog, project_policy, now=now)
-        inventory = parse_json(policy.regular(build_directories[key] / "inventory.json", build_v3.MAX_METADATA))
-        require(inventory["source_input_sha256"] == {name: identity["sha256"] for name, identity in source_inputs.items()},
-                "combined build source tree differs from independent policy source")
+        envelope = _paired_policy(build_directories[key], policy_directories[key], item, expected, inputs, now)
         oldest = min(oldest, handoff["observed_build"]["started_at"], envelope["observed"]["started_at"])
         result[key] = {"build": handoff["observed_build"], "policy": envelope["observed"], "checks": envelope["checks"]}
     require(now - oldest <= expected.build.max_age_seconds, "combined handoff or policy snapshot expired")
