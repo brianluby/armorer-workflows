@@ -426,7 +426,13 @@ class FinalPayloadSet:
 @contextmanager
 def prepare_final_payloads(handoffs: dict[str, Path], expected: ReleaseExpectation):
     """Prepare the entire independent selection set transactionally, without credentials or payload execution."""
-    copied = _validate_expected(expected)
+    with _prepare_snapshots(handoffs, _validate_expected(expected)) as (assembly, _):
+        yield assembly
+
+
+@contextmanager
+def _prepare_snapshots(handoffs, copied):
+    """Keep the exact verified packaging inputs private for paired policy validation."""
     keys = {item.selection["artifact_id"] for item in copied.selections}
     require(type(handoffs) is dict and set(handoffs) == keys and all(isinstance(p, Path) for p in handoffs.values()),
             "complete final handoff set mismatch")
@@ -435,7 +441,7 @@ def prepare_final_payloads(handoffs: dict[str, Path], expected: ReleaseExpectati
         scratch.chmod(0o700)
         final = scratch / "final"
         final.mkdir(mode=0o700)
-        observations, packages = {}, {}
+        observations, packages, snapshots = {}, {}, {}
         total = 0
         for item in copied.selections:
             key = item.selection["artifact_id"]
@@ -459,6 +465,7 @@ def prepare_final_payloads(handoffs: dict[str, Path], expected: ReleaseExpectati
             handoff = verify_handoff_v3(snapshot, item.selection, item.context, item.input_sha256,
                                        item.root_component_name, item.package_version, item.tool_sha256)
             observations[key] = handoff["observed_build"]
+            snapshots[key] = (snapshot, handoff["observed_build"])
             suffix = ".crate" if item.selection["profile"] == "library" else ".bin"
             final_suffix = ".crate" if item.selection["profile"] == "library" else ".tar.gz"
             packages[key] = _package(snapshot / (key + suffix), final / (key + final_suffix), item)
@@ -467,4 +474,4 @@ def prepare_final_payloads(handoffs: dict[str, Path], expected: ReleaseExpectati
             require(packages[key]["started_at"] >= observations[key]["finished_at"], "final package predates build")
         require(total + sum(p.stat().st_size for p in final.iterdir()) <= MAX_TOTAL,
                 "complete final staging budget exceeded")
-        yield FinalPayloadSet(final, copied, observations, packages, total)
+        yield FinalPayloadSet(final, copied, observations, packages, total), snapshots
