@@ -193,9 +193,10 @@ def _secret_report(path: Path, root: Path) -> list[dict]:
         require(isinstance(item, dict), "invalid secret scan report")
         rule, source, line, secret = (item.get("RuleID"), item.get("File"),
                                       item.get("StartLine"), item.get("Secret"))
+        end = item.get("EndLine")
         require(isinstance(rule, str) and SECRET_RULE_ID.fullmatch(rule) is not None and
                 isinstance(source, str) and 0 < len(source) <= 4096 and "\x00" not in source and
-                type(line) is int and 1 <= line <= 1000000000 and
+                type(line) is int and type(end) is int and 1 <= line <= end <= 1000000000 and
                 isinstance(secret, str) and 0 < len(secret) <= 4096,
                 "invalid secret scan report")
         candidate = Path(source)
@@ -203,7 +204,7 @@ def _secret_report(path: Path, root: Path) -> list[dict]:
                 candidate.as_posix() == source, "invalid secret scan report")
         regular = _regular_inside(root, candidate)
         findings.append({"rule": rule, "path": candidate.relative_to(root).as_posix(),
-                         "source": candidate if regular else None, "line": line, "secret": secret})
+                         "source": candidate if regular else None, "line": line, "end": end, "secret": secret})
     return findings
 
 
@@ -329,7 +330,7 @@ def _classify_secrets(root: Path, findings: list[dict]) -> tuple[int, list[dict]
     rust_claims = 0
     for finding in findings:
         if (finding["source"] is not None and finding["rule"] == SECRET_RULE and
-                SECRET_DIGEST.fullmatch(finding["secret"]) and
+                finding["line"] == finding["end"] and SECRET_DIGEST.fullmatch(finding["secret"]) and
                 counts[(finding["path"], finding["line"])] == 1):
             line = _matched_line(finding["source"], finding["line"])
             key = _claimed_path(line, finding["secret"]) if line is not None else None
@@ -367,7 +368,12 @@ def _blocking_message(blocking: list[dict], findings: list[dict], verified: int)
             path = path.replace(secret, "REDACTED")
         return _safe_path(path)
 
-    locations = ", ".join(f"{displayed(item['path'])}:{item['line']}[{item['rule']}]" for item in shown)
+    def location(item: dict) -> str:
+        start, end = item["line"], item["end"]
+        span = str(start) if start == end else f"{start}-{end}"
+        return f"{displayed(item['path'])}:{span}[{item['rule']}]"
+
+    locations = ", ".join(map(location, shown))
     more = f", +{len(ordered) - len(shown)} more" if len(ordered) > len(shown) else ""
     return (f"secret scan failed: {len(blocking)} blocking finding(s) ({rule_text}); "
             f"raw detections: {len(findings)}; verified non-secret metadata: {verified}; locations: {locations}{more}; "

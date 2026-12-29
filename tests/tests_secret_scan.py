@@ -29,7 +29,7 @@ def digest(data: bytes) -> str:
 
 
 def finding(root: Path, relative: str, line: int, secret: str, rule: str = "generic-api-key") -> dict:
-    return {"RuleID": rule, "File": str(root / relative), "StartLine": line, "Secret": secret}
+    return {"RuleID": rule, "File": str(root / relative), "StartLine": line, "EndLine": line, "Secret": secret}
 
 
 def report_runner(payload, code=None, seen=None, check=None):
@@ -323,13 +323,26 @@ class SecretScanClassificationTests(unittest.TestCase):
             self.assertIn("third.json:2", message)
             self.assertNotIn("second.json", message)
 
+    def test_multiline_match_cannot_borrow_a_verified_digest_from_its_start_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            value = digest(b"metadata")
+            (root / "artifact").write_bytes(b"metadata")
+            (root / "sample.txt").write_text(f'"artifact" = "{value}"\nother = "{value}"\n')
+            item = finding(root, "sample.txt", 1, value)
+            with self.assertRaises(common.Failure) as caught:
+                ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch,
+                                runner=report_runner([dict(item, EndLine=2)]))
+            self.assertIn("sample.txt:1-2[generic-api-key]", str(caught.exception))
+            self.assertNotIn(value, str(caught.exception))
+
     def test_diagnostics_sanitize_untrusted_paths_and_never_echo_secrets(self):
         with tempfile.TemporaryDirectory() as directory:
             root, scratch = tree(Path(directory))
             nasty = "evil\n::add-mask::DO-NOT-ECHO\x1b[31m.txt"
             secret = "not-a-digest-credential-value"
             payload = [{"RuleID": "generic-api-key", "File": str(root / nasty),
-                        "StartLine": 1, "Secret": secret}]
+                        "StartLine": 1, "EndLine": 1, "Secret": secret}]
             with self.assertRaises(common.Failure) as caught:
                 ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(payload))
             message = str(caught.exception)
@@ -340,7 +353,7 @@ class SecretScanClassificationTests(unittest.TestCase):
             self.assertIn("evil", message)
             self.assertIn("add-mask", message)
             outside = json.dumps([{"RuleID": "github-pat", "File": "/etc/passwd",
-                                   "StartLine": 1, "Secret": secret}]).encode()
+                                   "StartLine": 1, "EndLine": 1, "Secret": secret}]).encode()
             with self.assertRaisesRegex(common.Failure, "report validation"):
                 ci.scan_secrets(root, Path("/trusted/gitleaks"), scratch, runner=report_runner(outside))
 
@@ -351,13 +364,16 @@ class SecretScanClassificationTests(unittest.TestCase):
                 b"{not json",
                 b"[" * 1500 + b"]" * 1500,
                 json.dumps([dict(finding(root, "x", 1, "s"), Entropy=float("nan"))]).encode(),
-                b'[{"RuleID": "github-pat", "RuleID": "github-pat", "File": "/x", "StartLine": 1, "Secret": "s"}]',
+                *(json.dumps([dict(finding(root, "x", 2, "s"), EndLine=end)]).encode()
+                  for end in (1, True, None, "2", 1000000001)),
+                json.dumps([{"RuleID": "github-pat", "File": str(root / "x"), "StartLine": 1, "Secret": "s"}]).encode(),
+                b'[{"RuleID": "github-pat", "RuleID": "github-pat", "File": "/x", "StartLine": 1, "EndLine": 1, "Secret": "s"}]',
                 json.dumps([{"RuleID": "bad rule id", "File": str(root / "x"), "StartLine": 1,
-                             "Secret": "s"}]).encode(),
+                             "EndLine": 1, "Secret": "s"}]).encode(),
                 json.dumps([{"RuleID": "github-pat", "File": str(root / "x"), "StartLine": 0,
-                             "Secret": "s"}]).encode(),
+                             "EndLine": 1, "Secret": "s"}]).encode(),
                 json.dumps([{"RuleID": "github-pat", "File": "relative", "StartLine": 1,
-                             "Secret": "s"}]).encode(),
+                             "EndLine": 1, "Secret": "s"}]).encode(),
             ]
             for payload in malformed:
                 with self.subTest(payload=payload[:40]), self.assertRaisesRegex(
@@ -498,7 +514,7 @@ class RustItemTests(unittest.TestCase):
         (self.root / "other").write_text(f'token = "{GITHUB_PAT}"\n')
         items = [finding(self.root, self.snapshot.name, 1, checksum),
                  finding(self.root, "other", 1, GITHUB_PAT, "github-pat"),
-                 dict(self.item, StartLine=3),
+                 dict(self.item, StartLine=3, EndLine=3),
                  finding(self.root, self.snapshot.name, 4, digest(b"wrong"))]
         for order in (items, items[::-1]):
             with self.assertRaises(common.Failure) as caught:
@@ -555,7 +571,7 @@ class RustItemTests(unittest.TestCase):
         self.snapshot.write_text("[wire]\n" + self.claim * 130)
         with patch.object(ci, "_matched_line", wraps=ci._matched_line) as read_line, \
                 self.assertRaisesRegex(common.Failure, "claim limit"):
-            self.scan(*(dict(self.item, StartLine=n) for n in range(2, 132)))
+            self.scan(*(dict(self.item, StartLine=n, EndLine=n) for n in range(2, 132)))
         self.assertEqual(read_line.call_count, 129)
 
     def test_malformed_wire_digest_blocks(self):
@@ -673,6 +689,16 @@ class RealSecretScanTests(unittest.TestCase):
             self.assertIn("1 blocking finding(s) (github-pat=1)", str(caught.exception))
             self.assertIn("verified non-secret metadata: 2", str(caught.exception))
             self.assertNotIn(GITHUB_PAT, str(caught.exception))
+
+    def test_real_cross_line_match_reports_the_full_range_privately(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, scratch = tree(Path(directory))
+            field = "frozen_at_utc" + "="
+            (root / "sample.md").write_text("    estimator='host_" + "tokens',\n    " + field + "'2030-02-28'\n")
+            with self.assertRaises(common.Failure) as caught:
+                self.scan(root, scratch)
+            self.assertIn("sample.md:1-2[generic-api-key]", str(caught.exception))
+            self.assertNotIn(field, str(caught.exception))
 
     def test_real_mixed_evidence_requires_independent_verification(self):
         with tempfile.TemporaryDirectory() as directory:

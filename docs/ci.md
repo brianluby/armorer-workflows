@@ -139,6 +139,10 @@ separately. Resolve the scanner failure before drawing conclusions about the
 contents. Full Git history scanning and online-only Zizmor audits are outside
 this gate. Passing is not proof that no secret or workflow vulnerability exists.
 
+A match that spans lines is reported as `path:start-end` and stays blocking.
+Inspect the whole range privately: the triggering text and assigned value may
+be on different lines. A checksum on the first line cannot prove that match.
+
 Only a single `generic-api-key` detection on a line can qualify. Its exact value
 must appear once as a lowercase SHA-256 digest assigned to a quoted file path.
 The runtime recomputes the digest from a regular file inside the checkout. Use
